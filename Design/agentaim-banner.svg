@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="328" viewBox="0 0 1200 328" role="img" aria-labelledby="title desc">
+  <title id="title">AgentAim</title>
+  <desc id="desc">Desktop aim trainer. A white sight locks onto a red target and a mint ring marks the hit.</desc>
+  <defs>
+    <linearGradient id="field" x2="1" y2=".23">
+      <stop stop-color="#080b0c"/><stop offset=".47" stop-color="#0d1112"/><stop offset="1" stop-color="#151b18"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#a7e762" stop-opacity=".2"/><stop offset="1" stop-color="#a7e762" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="coral" cx=".34" cy=".23" r=".82">
+      <stop stop-color="#ff755c"/><stop offset=".56" stop-color="#ff4039"/><stop offset="1" stop-color="#df1e32"/>
+    </radialGradient>
+    <radialGradient id="bloom">
+      <stop stop-color="#ff352d" stop-opacity=".7"/><stop offset="1" stop-color="#f83221" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" fill="#d9fbd3" opacity=".17"/>
+    </pattern>
+    <pattern id="slats" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="skewX(-26)">
+      <path stroke="#daff39" stroke-width="3" d="M2 0v10"/>
+    </pattern>
+    <linearGradient id="veil">
+      <stop stop-color="white" stop-opacity=".09"/><stop offset=".45" stop-color="white" stop-opacity=".04"/>
+      <stop offset=".71" stop-color="white" stop-opacity=".92"/><stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <mask id="fade"><rect width="1200" height="328" fill="url(#veil)"/></mask>
+    <path id="plus" d="M-6 0H6M0-6V6" stroke="#d0ddce" stroke-width="1.4"/>
+    <path id="sight" d="M-32 0h22M10 0h22M0-32v22M0 10v22"/>
+    <g id="scale">
+      <path d="M0 -142v16" stroke-width="2"/>
+      <path d="M0 -142v6" transform="rotate(3)"/>
+      <path d="M0 -142v6" transform="rotate(6)"/>
+      <path d="M0 -142v6" transform="rotate(9)"/>
+      <path d="M0 -142v6" transform="rotate(12)"/>
+    </g>
+    <g id="quadrant">
+      <use xlink:href="#scale"/><use xlink:href="#scale" transform="rotate(15)"/>
+      <use xlink:href="#scale" transform="rotate(30)"/><use xlink:href="#scale" transform="rotate(45)"/>
+      <use xlink:href="#scale" transform="rotate(60)"/><use xlink:href="#scale" transform="rotate(75)"/>
+    </g>
+    <style>
+      @keyframes aim {
+        0%, 14%, 82%, 100% { transform: translate(0,0); }
+        31%, 45% { transform: translate(-109px,55px); }
+        60%, 69% { transform: translate(62px,-51px); }
+      }
+      @keyframes hit {
+        0%, 81% { opacity: 0; transform: scale(.72); }
+        84% { opacity: 1; transform: scale(.85); }
+        98%, 100% { opacity: 0; transform: scale(1.42); }
+      }
+      @keyframes turn { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: no-preference) {
+        .reticle { animation: aim 4.6s cubic-bezier(.23,.85,.18,1) infinite; }
+        .hit { animation: hit 4.6s ease-out infinite; }
+        .dial { animation: turn 56s linear infinite; }
+      }
+    </style>
+  </defs>
+
+  <rect width="1200" height="328" rx="16" fill="url(#field)"/>
+  <path fill="#d6ff33" opacity=".025" d="M815 0h200L805 328H605zM1030 0h32L852 328h-32z"/>
+  <rect width="1200" height="328" fill="url(#dots)" mask="url(#fade)"/>
+  <g transform="translate(927 164)">
+    <circle r="286" fill="url(#halo)"/>
+    <g fill="none" stroke="#bed1aa">
+      <path opacity=".35" d="M-230 0H230 M0-164V164" stroke-dasharray="2 6"/>
+      <circle r="206" opacity=".19"/>
+      <circle r="174" opacity=".35" stroke-dasharray="1 6"/>
+      <circle r="116" opacity=".33"/>
+      <circle r="85" opacity=".23" stroke-dasharray="3 4"/>
+      <g class="dial" opacity=".72">
+        <use xlink:href="#quadrant"/><use xlink:href="#quadrant" transform="rotate(90)"/>
+        <use xlink:href="#quadrant" transform="rotate(180)"/><use xlink:href="#quadrant" transform="rotate(270)"/>
+        <circle r="150" stroke="#d9ff31" stroke-width="3" stroke-dasharray="68 167.62" transform="rotate(-58)"/>
+      </g>
+      <g stroke="#e1ff47" stroke-width="2.5">
+        <path d="M-78-55v-23h23 M55-78h23v23 M78 55v23H55 M-55 78h-23V55"/>
+      </g>
+    </g>
+    <circle r="84" fill="url(#bloom)"/>
+    <circle r="52" fill="#060a0d"/>
+    <circle r="47" fill="url(#coral)" stroke="#fff" stroke-width="3"/>
+    <circle r="9" fill="#a71927" opacity=".5"/>
+    <circle class="hit" opacity="0" r="72" stroke="#63ffdb" stroke-width="5" stroke-dasharray="78 35.1" fill="none"/>
+    <g class="reticle">
+      <use xlink:href="#sight" stroke="#080c10" stroke-width="10" stroke-linecap="square"/>
+      <use xlink:href="#sight" stroke="#fff" stroke-width="5" stroke-linecap="square"/>
+    </g>
+  </g>
+
+  <g font-family="Menlo,Consolas,monospace" font-size="17" letter-spacing="3">
+    <g transform="translate(72 62)">
+      <path d="M0 0h9l-9 17h-9zM15 0h9l-9 17H6zM30 0h9l-9 17h-9z" fill="#d9ff31"/>
+      <text x="56" y="15" fill="#e7efe9" font-weight="bold">DESKTOP AIM TRAINER</text>
+    </g>
+    <path d="M66 266H406" stroke="#687066" stroke-width="1"/>
+    <path d="M66 266H117" stroke="#d9ff31" stroke-width="3"/>
+    <path d="M426 260h202v12H426z" fill="url(#slats)" opacity=".48"/>
+  </g>
+  <g transform="translate(55 214) skewX(-10)">
+    <text fill="#daff33" font-family="Helvetica Neue,Arial,Liberation Sans,sans-serif" font-weight="bold" font-size="142" letter-spacing="-5" stroke="#daff33" stroke-width="2" textLength="577" lengthAdjust="spacingAndGlyphs">AgentAim</text>
+  </g>
+  <g opacity=".62">
+    <use xlink:href="#plus" x="696" y="40"/><use xlink:href="#plus" x="1158" y="40"/>
+    <use xlink:href="#plus" x="696" y="288"/><use xlink:href="#plus" x="1158" y="288"/>
+  </g>
+</svg>

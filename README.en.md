@@ -1,157 +1,86 @@
 <p align="center">
-  <img src="Design/agentaim-app-icon-v2.png" width="128" alt="AgentAim icon">
+  <img src="Design/agentaim-banner.svg" width="100%" alt="AgentAim · Desktop aim training for macOS and Windows">
 </p>
 
-<h1 align="center">AgentAim</h1>
-
-<p align="center"><strong>Turn AI coding wait time into aim practice.</strong></p>
+<h3 align="center">Your AI codes. You aim.</h3>
 
 <p align="center">
-  <a href="README.md">简体中文</a> · English
+  Practice a few shots right on your desktop while Codex, Claude Code, or WorkBuddy runs tests. Press <kbd>Esc</kbd> to get back to your editor.
 </p>
 
 <p align="center">
-  <a href="https://github.com/improvingmyse1f/agentaim/actions/workflows/ci.yml"><img src="https://github.com/improvingmyse1f/agentaim/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-black" alt="MIT License"></a>
+  <strong><a href="https://github.com/improvingmyse1f/agentaim/releases/download/v0.1.0-preview.2/AgentAim-Windows-x64-0.1.0-preview.2.zip">↓ Windows x64</a></strong> ·
+  <strong><a href="https://github.com/improvingmyse1f/agentaim/releases/download/v0.1.0-preview.2/AgentAim-macOS-0.1.0-preview.2.zip">↓ macOS Apple Silicon</a></strong> ·
+  <a href="#installation">Installation</a> · <a href="README.md">简体中文</a>
 </p>
+
+https://github.com/user-attachments/assets/7b3f554b-2f36-4b62-973d-02acc9d5296e
 
 <p align="center">
-  <a href="https://github.com/improvingmyse1f/agentaim/releases">Download preview</a> ·
-  <a href="https://github.com/improvingmyse1f/agentaim/issues/new/choose">Report an issue</a> ·
-  <a href="ROADMAP.md">Roadmap</a>
+  <sub><strong>One More Shot</strong> / V2 · 28.7 seconds · <a href="https://github.com/improvingmyse1f/agentaim/releases/download/v0.1.0-preview.2/AgentAim-V2-1080p.mp4">Download in 1080p</a> · <a href="docs/trailer.md">Footage and credits</a></sub>
 </p>
+
+## Practice and review
+
+When AgentAim opens, a small ring appears at the bottom of your screen for 10 seconds. Move your cursor into the ring and hover for **2 seconds** to begin training with three red targets. You can also start from the menu.
+
+| Mode | How it works | macOS app menu | Windows tray menu |
+| --- | --- | --- | --- |
+| **Three targets** | Switch between three targets and challenge your best streak | 开始训练 `⌘1` | Start training |
+| **Micro flicks** | Keep your sight centered and hit each target before moving on. Track first-shot accuracy and mean time per hit | 定心微调 `⌘3` | Micro flicks |
+| **Review your shots** | Browse your last 20 rounds, see up to 64 shots per round, and replay a selected mode | 训练记录 `⌘2` | Training history… |
+
+**AgentAim captures the mouse during training.** Press <kbd>Esc</kbd>, <kbd>Q</kbd>, or right-click to exit immediately. There is no round time limit. Training ends automatically after 90 seconds without mouse movement or shots. Training history stays in memory until you quit.
+
+### Match your usual aim settings
+
+- Select **VALORANT** or **CS2** in Settings and enter your in-game sensitivity. Switching games converts the value automatically. DPI is optional and only used to display `cm/360`.
+- Import a local image as your target with transparent areas excluded from hit detection. You can also use the default circular target. Press <kbd>C</kbd> to change the crosshair, <kbd>T</kbd> to change the circular target color, or <kbd>B</kbd> to change the background during a round.
 
 <p align="center">
-  <img src="Design/agentaim-social-preview.png" width="960" alt="AgentAim turns AI coding wait time into aim practice">
+  <img src="Design/agentaim-gameplay-assets-preview.png" width="640" alt="Hover ring, red and cyan targets, micro flick, mint hit ring, and amber miss marker on light and dark backgrounds">
 </p>
 
-AgentAim is an open-source, native desktop aim trainer for the moments when Codex, Claude Code,
-WorkBuddy, or another coding agent is working. It does not inspect game windows, control a game,
-or provide aim assistance.
+### Let your coding agent invite you to practice
 
-> [!NOTE]
-> This is a public preview. The macOS release currently supports Apple Silicon only. The Windows
-> release supports Windows 10 22H2 and Windows 11 x64. Release binaries are not commercially
-> code-signed, so macOS Gatekeeper or Windows SmartScreen may show a warning.
+Follow the [hook integration guide](docs/guide.md#接入-codex--claude-code-hooks) to merge the relevant hooks, then enable **Start when an agent works** in the AgentAim tray settings on Windows or 「Agent 工作时显示圆环」 in the app on macOS. AgentAim shows the confirmation ring when your agent begins working. Hovering confirms training, which ends automatically when the agent needs your attention.
 
-## See it in 30 seconds
+Automatic training and launch at login are off by default. AgentAim runs locally without telemetry, game-window inspection, or game control. Hooks forward lifecycle metadata and exclude prompts, code, and conversation content. macOS requires no Accessibility, Input Monitoring, or Screen Recording permissions.
 
-`Agent starts working` → `confirmation ring appears` → `hover for 2 seconds` → `practice over your desktop` → `Esc exits immediately`
+## Installation
 
-<p align="center">
-  <img src="Design/agentaim-gameplay-assets-preview.png" width="680" alt="AgentAim production-rendered targets and crosshair">
-</p>
+[Public preview v0.1.0-preview.2](https://github.com/improvingmyse1f/agentaim/releases/tag/v0.1.0-preview.2) has no commercial code signature or Apple notarization. Verify the release SHA-256 before installing. Windows automated tests have passed, and hands-on testing on Windows remains pending.
 
-<p align="center"><sub>Native-rendered preview on light and dark backgrounds. From left to right, hover ring, two target colors, micro flick, hit and miss.</sub></p>
+- **Windows 10 22H2 / 11 x64.** Extract the archive and run `AgentAim.exe`. Right-click its icon in the notification area. You may also use the [PowerShell installer](WINDOWS.md#安装).
+- **macOS 13+ · Apple Silicon.** Extract the archive and move `AgentAim.app` to Applications. If Gatekeeper blocks the first launch, verify the source, open **System Settings → Privacy & Security**, and choose **Open Anyway**. The current macOS interface is primarily Simplified Chinese. [Detailed instructions](docs/guide.md#安装)
 
-## Why AgentAim
+<details>
+<summary>One-command installation and emergency exit</summary>
 
-- Starts from the app menu, or shows a small confirmation ring when an agent begins working.
-- Requires a two-second hover before an automatic trigger can take over the screen.
-- Exits immediately with `Esc`, `Q`, or right-click; 90 seconds of inactivity is the final fallback.
-- Matches VALORANT and Counter-Strike 2 sensitivity; DPI is optional and only used for `cm/360`.
-- Requests no Accessibility, Input Monitoring, or Screen Recording permissions on macOS.
-- Keeps automatic training and launch-at-login disabled by default.
+Run the installer only after the user explicitly agrees to install an unsigned preview (also unnotarized on macOS).
 
-## Practice
-
-On macOS, use `⌘1` for three targets or `⌘3` for micro flicks. On Windows, choose **Start training** or **Micro flicks** in the tray. Micro flicks keep the sight centered. A miss leaves the target in place until you hit it. Review first-shot accuracy and mean time per hit, including corrections.
-
-Press `C` to switch between an open cross and a dot, `T` for coral or cyan and `B` for a transparent or dark background. A broken mint ring marks hits and an amber X marks misses.
-
-## Reviewing a round
-
-With AgentAim active on macOS, press `⌘1` to start or `⌘2` to review your last 20 nonempty rounds.
-The plot shows up to 64 shots per round relative to the target center. A miss uses the nearest
-center. Distant misses are pinned to the outer ring. Totals cover the full round. On Windows, choose **Training history…** in the tray to review the same history and **Replay**
-to repeat the selected mode. Empty rounds are excluded. Results stay in memory and disappear when you quit.
-
-On Windows, you can also preview and save the sight, target color and background in
-**Settings…**. Choose **Import image…** to use a local avatar target or **Restore default** to use the
-circular target again. Transparent images use alpha ≥ 128 for hit detection; opaque images are cropped
-to a circle. The processed image is stored in local settings. **Save** applies changes from the next
-round. In-round appearance changes last for that round, and `T` is disabled for avatar targets.
-
-## Install on macOS
-
-### For people
-
-1. Download `AgentAim-macOS-<version>.zip` from
-   [GitHub Releases](https://github.com/improvingmyse1f/agentaim/releases).
-2. Extract it and move `AgentAim.app` to Applications.
-3. Try to open it once. If Gatekeeper blocks it, open **System Settings → Privacy & Security**,
-   scroll to Security, choose **Open Anyway**, and confirm with your login password.
-
-The current macOS interface is primarily Simplified Chinese. English UI localization is tracked in
-the [roadmap](ROADMAP.md).
-
-### For an agent
-
-Run this only after the user explicitly agrees to install an unsigned and unnotarized build:
+**macOS Terminal**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/improvingmyse1f/agentaim/main/scripts/install.sh | zsh
 ```
 
-The installer downloads the latest GitHub Release, verifies its SHA-256, installs it to
-`~/Applications/AgentAim.app`, removes quarantine from that app, and opens it. It does not use
-`sudo` or install agent hooks. During an update it keeps the previous app until the new copy has
-been installed and a launch request succeeds, and restores the previous version on failure.
-
-The default channel is `preview`. An agent can also pin an exact version:
-
-```bash
-./scripts/install.sh v0.1.0-preview.2
-```
-
-After installation, tell the user that `Esc` exits training. If pointer input ever appears stuck,
-run `killall AgentAim` in Terminal.
-
-## Install on Windows
-
-Run in PowerShell:
+**Windows PowerShell**
 
 ```powershell
 irm https://raw.githubusercontent.com/improvingmyse1f/agentaim/main/scripts/install-windows.ps1 | iex
 ```
 
-The installer places AgentAim in `%LOCALAPPDATA%\AgentAim`, creates a Start Menu shortcut, and
-launches it without administrator privileges. See [WINDOWS.md](WINDOWS.md) for details.
+Both installers verify the downloaded release and install without administrator privileges. The macOS app is installed in `~/Applications/AgentAim.app` and Windows in `%LOCALAPPDATA%\AgentAim`. Installing the app does not install hooks. See the [macOS agent guide](AGENTS.md) and [Windows agent guide](AGENTS-WINDOWS.md) for details.
 
-## Optional agent integration
+If mouse input is ever stuck, run `killall AgentAim` in macOS Terminal. On Windows, end `AgentAim.exe` in Task Manager or run `Stop-Process -Name AgentAim -Force` in PowerShell.
 
-AgentAim includes hook templates for Codex, Claude Code, and WorkBuddy. Hooks are never installed
-silently. They forward only allowlisted lifecycle metadata over a private local socket and exclude
-prompts, transcripts, tool inputs, tool outputs, working directories, and error text.
+</details>
 
-See the Chinese [README](README.md) and [AGENTS.md](AGENTS.md) for the full integration and safety
-contract.
+## Development and feedback
 
-## Build and test
+The macOS app uses Swift, AppKit, and Core Animation. The Windows app uses Rust, Win32, and Raw Input. Both replay shared [gameplay vectors](fixtures/gameplay-v1.json) and [projection vectors](fixtures/projection-v1.json) to verify target positions, hits, scoring, and mouse angles.
 
-macOS:
+[Build and configuration](docs/guide.md#运行) · [Performance measurements](docs/performance.md) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Report an issue](https://github.com/improvingmyse1f/agentaim/issues/new/choose) · [Security](SECURITY.md)
 
-```bash
-swift test
-./scripts/package.sh
-```
-
-Portable Rust core and Windows shell:
-
-```bash
-cd port
-cargo test --workspace
-```
-
-Gameplay changes must update and verify the shared fixture in `fixtures/gameplay-v1.json`.
-
-## Project documents
-
-- [Contributing](CONTRIBUTING.md)
-- [Security](SECURITY.md)
-- [Roadmap](ROADMAP.md)
-- [Changelog](CHANGELOG.md)
-
-## License
-
-[MIT](LICENSE)
+AgentAim is a noncommercial project with no current revenue. Code is released under the [MIT License](LICENSE). See [trailer credits](docs/trailer.md) for third-party footage.
