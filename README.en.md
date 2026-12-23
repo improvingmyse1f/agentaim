@@ -42,7 +42,7 @@ or provide aim assistance.
   <img src="Design/agentaim-gameplay-assets-preview.png" width="680" alt="AgentAim production-rendered targets and crosshair">
 </p>
 
-<p align="center"><sub>Source build preview on light and dark backgrounds. From left to right, hover ring, two target colors, micro flick, hit and miss.</sub></p>
+<p align="center"><sub>Native-rendered preview on light and dark backgrounds. From left to right, hover ring, two target colors, micro flick, hit and miss.</sub></p>
 
 ## Why AgentAim
 
@@ -53,7 +53,7 @@ or provide aim assistance.
 - Requests no Accessibility, Input Monitoring, or Screen Recording permissions on macOS.
 - Keeps automatic training and launch-at-login disabled by default.
 
-## Practice in the source build
+## Practice
 
 On macOS, use `⌘1` for three targets or `⌘3` for micro flicks. On Windows, choose **Start training** or **Micro flicks** in the tray. Micro flicks keep the sight centered. A miss leaves the target in place until you hit it. Review first-shot accuracy and mean time per hit, including corrections.
 
@@ -63,11 +63,10 @@ Press `C` to switch between an open cross and a dot, `T` for coral or cyan and `
 
 With AgentAim active on macOS, press `⌘1` to start or `⌘2` to review your last 20 nonempty rounds.
 The plot shows up to 64 shots per round relative to the target center. A miss uses the nearest
-center. Distant misses are pinned to the outer ring. Totals cover the full round. In the Windows
-source build, choose **Training history…** in the tray to review the same history and **Replay**
+center. Distant misses are pinned to the outer ring. Totals cover the full round. On Windows, choose **Training history…** in the tray to review the same history and **Replay**
 to repeat the selected mode. Empty rounds are excluded. Results stay in memory and disappear when you quit.
 
-The Windows source build also lets you preview and save the sight, target color and background in
+On Windows, you can also preview and save the sight, target color and background in
 **Settings…**. Choose **Import image…** to use a local avatar target or **Restore default** to use the
 circular target again. Transparent images use alpha ≥ 128 for hit detection; opaque images are cropped
 to a circle. The processed image is stored in local settings. **Save** applies changes from the next
@@ -102,7 +101,7 @@ been installed and a launch request succeeds, and restores the previous version 
 The default channel is `preview`. An agent can also pin an exact version:
 
 ```bash
-./scripts/install.sh v0.1.0-preview.1
+./scripts/install.sh v0.1.0-preview.2
 ```
 
 After installation, tell the user that `Esc` exits training. If pointer input ever appears stuck,

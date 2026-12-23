@@ -27,7 +27,7 @@ irm https://raw.githubusercontent.com/improvingmyse1f/agentaim/main/scripts/inst
 - 紧急退出：任务管理器结束 `AgentAim.exe`，或在 PowerShell 执行
   `Stop-Process -Name AgentAim -Force`。进程退出后 Windows 会自动解除光标裁剪。
 
-## 当前源码版
+## 训练与复盘
 
 - **Start training** 练三靶切换。托盘显示上局命中数、总枪数、命中率、最高连击和得分。
 - **Micro flicks** 在主屏固定准星，命中才换靶。托盘显示命中数、总枪数、首枪命中靶数和平均命中用时。
@@ -55,7 +55,7 @@ cd port
 cargo test --workspace
 cargo build --release -p agentaim-windows
 cd ..
-.\scripts\package-windows.ps1 -Version 0.1.0
+.\scripts\package-windows.ps1 -Version 0.1.0-preview.2
 ```
 
 输出位于 `dist/AgentAim-Windows-x64-<version>.zip`。

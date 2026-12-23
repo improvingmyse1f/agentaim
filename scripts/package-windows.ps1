@@ -11,7 +11,9 @@ $Archive = Join-Path $ProjectDir "dist/AgentAim-Windows-x64-$Version.zip"
 Push-Location $PortDir
 try {
     cargo build --release -p agentaim-windows
+    if ($LASTEXITCODE -ne 0) { throw "Windows release build failed." }
     cargo test --workspace
+    if ($LASTEXITCODE -ne 0) { throw "Windows workspace tests failed." }
 } finally {
     Pop-Location
 }
@@ -23,6 +25,8 @@ Copy-Item (Join-Path $PortDir "target/release/AgentAimHook.exe") $StageDir
 Copy-Item (Join-Path $ProjectDir "LICENSE") $StageDir
 Copy-Item (Join-Path $ProjectDir "WINDOWS.md") $StageDir
 Copy-Item (Join-Path $ProjectDir "AGENTS-WINDOWS.md") $StageDir
+New-Item -ItemType Directory -Force (Join-Path $StageDir "scripts") | Out-Null
+Copy-Item (Join-Path $ProjectDir "scripts/uninstall-windows.ps1") (Join-Path $StageDir "scripts")
 Copy-Item (Join-Path $ProjectDir "hooks/windows-*.json") $StageDir
 
 if (Test-Path $Archive) { Remove-Item -Force $Archive }

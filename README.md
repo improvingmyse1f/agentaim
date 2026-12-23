@@ -40,7 +40,7 @@ WorkBuddy 等 Agent 工作时的等待。它不读取游戏画面，不控制其
   <img src="Design/agentaim-gameplay-assets-preview.png" width="680" alt="AgentAim 实际靶子与准星绘制效果">
 </p>
 
-<p align="center"><sub>当前源码版在深浅背景下的原生绘制预览。由左至右为悬停圆环、两种靶色、微调瞄准、命中、脱靶。</sub></p>
+<p align="center"><sub>深浅背景下的原生绘制预览。由左至右为悬停圆环、两种靶色、微调瞄准、命中、脱靶。</sub></p>
 
 ## 为什么是 AgentAim
 
@@ -50,7 +50,7 @@ WorkBuddy 等 Agent 工作时的等待。它不读取游戏画面，不控制其
 - **默认不打扰**：自动开始与登录启动默认关闭，不需要辅助功能、输入监控或屏幕录制权限。
 - **跨端对表**：macOS 与 Windows 共享玩法向量，命中、计分和随机数顺序由测试锁定。
 
-## 当前源码版
+## 训练功能
 
 - 三靶练切换，定心微调练小角度点射。菜单直接开局，圆环悬停 2 秒进入三靶。
 - 靶子出生即为判定大小。命中显示薄荷色断环，脱靶显示琥珀色叉号。局内仅显示时间、命中数据和退出键。
@@ -96,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/improvingmyse1f/agentaim/main/scrip
 默认安装 `preview` 频道，也可以显式指定版本：
 
 ```bash
-./scripts/install.sh v0.1.0-preview.1
+./scripts/install.sh v0.1.0-preview.2
 ```
 
 Agent 不应只根据脚本退出码声称安装成功；至少确认应用文件存在，并实际请求 macOS 启动它：
@@ -486,7 +486,7 @@ cd port
 cargo test --workspace
 cargo run --release -p agentaim-windows --bin AgentAim
 cd ..
-.\scripts\package-windows.ps1 -Version 0.1.0
+.\scripts\package-windows.ps1 -Version 0.1.0-preview.2
 ```
 
 ## 跨端玩法合同
