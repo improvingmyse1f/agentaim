@@ -45,6 +45,29 @@ public struct AimTarget: Equatable, Sendable, Codable {
     }
 }
 
+/// Square image alpha in top-to-bottom row order. Aim coordinates have y pointing up.
+public struct TargetMask: Sendable {
+    private let side: Int
+    private let alpha: [UInt8]
+
+    public init?(side: Int, alpha: [UInt8]) {
+        guard side > 0, alpha.count / side == side, alpha.count % side == 0,
+              alpha.contains(where: { $0 >= 128 }) else { return nil }
+        self.side = side
+        self.alpha = alpha
+    }
+
+    func contains(_ point: AimPoint, in target: AimTarget) -> Bool {
+        guard target.diameter > 0 else { return false }
+        let u = 0.5 + (point.x - target.center.x) / target.diameter
+        let v = 0.5 - (point.y - target.center.y) / target.diameter
+        guard (0...1).contains(u), (0...1).contains(v) else { return false }
+        let x = min(side - 1, Int(u * Double(side)))
+        let y = min(side - 1, Int(v * Double(side)))
+        return alpha[y * side + x] >= 128
+    }
+}
+
 /// 带序号的目标快照，只用于对表与验收。
 public struct TargetSnapshot: Equatable, Sendable, Codable {
     public var index: Int
@@ -112,6 +135,8 @@ public struct TargetFieldParameters: Equatable, Sendable, Codable {
 /// 随机性由外部注入的 `SplitMix64` 提供，调用顺序是契约的一部分：
 /// 每生成一个靶子，先抽 1 次直径，再抽最多 `candidateAttempts` 组 (x, y)。
 public struct TargetField: Sendable {
+    /// A custom target replaces only the hit shape, never the spawn geometry or RNG.
+    public var targetMask: TargetMask?
     public var parameters: TargetFieldParameters
     public var screenWidth: Double
     public var screenHeight: Double
@@ -176,8 +201,10 @@ public struct TargetField: Sendable {
                 x: origin.x + rng.nextDouble(in: -extent.x...extent.x),
                 y: origin.y + rng.nextDouble(in: -extent.y...extent.y)
             )
-            let occupied = targets.compactMap { $0 }
-            if occupied.allSatisfy({ $0.center.distance(to: candidate) > spacing }) {
+            if targets.allSatisfy({ slot in
+                guard let target = slot else { return true }
+                return target.center.distance(to: candidate) > spacing
+            }) {
                 break
             }
         }
@@ -213,7 +240,7 @@ public struct TargetField: Sendable {
 
     /// 一枪打在哪一只上。
     ///
-    /// 命中判定取「圆心距 ≤ 半径」里最近的那一只；距离相同时取序号小的
+    /// 在命中区域内（默认圆形，可选头像轮廓）取最近的那一只；距离相同时取序号小的
     /// （严格小于比较决定了这一点，别改成 `<=`）。
     public func hitTest(at point: AimPoint) -> Int? {
         var best: Int?
@@ -221,7 +248,7 @@ public struct TargetField: Sendable {
         for (index, target) in targets.enumerated() {
             guard let target else { continue }
             let distance = target.center.distance(to: point)
-            if distance <= target.radius, distance < bestDistance {
+            if distance < bestDistance, targetMask?.contains(point, in: target) ?? (distance <= target.radius) {
                 bestDistance = distance
                 best = index
             }

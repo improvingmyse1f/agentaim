@@ -98,10 +98,11 @@ pub struct ProjectedPoint {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PerspectiveProjection {
-    pub horizontal_field_of_view: f64,
-    pub viewport_width: f64,
-    pub viewport_height: f64,
-    pub inset: f64,
+    viewport_width: f64,
+    viewport_height: f64,
+    inset: f64,
+    focal: f64,
+    max_yaw: f64,
 }
 
 impl PerspectiveProjection {
@@ -125,44 +126,57 @@ impl PerspectiveProjection {
         {
             return None;
         }
+        let focal = viewport_width / (2.0 * (horizontal_field_of_view.to_radians() / 2.0).tan());
         Some(Self {
-            horizontal_field_of_view,
             viewport_width,
             viewport_height,
             inset,
+            focal,
+            max_yaw: ((viewport_width / 2.0 - inset) / focal).atan().to_degrees(),
         })
     }
 
     pub fn focal_length(self) -> f64 {
-        self.viewport_width / (2.0 * (self.horizontal_field_of_view.to_radians() / 2.0).tan())
+        self.focal
     }
 
     pub fn clamped(self, angles: AimAngles) -> AimAngles {
-        let focal_length = self.focal_length();
-        let half_usable_width = self.viewport_width / 2.0 - self.inset;
-        let max_yaw = (half_usable_width / focal_length).atan().to_degrees();
-        let yaw_degrees = angles.yaw_degrees.clamp(-max_yaw, max_yaw);
+        self.constrained(angles).0
+    }
 
+    fn constrained(self, angles: AimAngles) -> (AimAngles, f64) {
+        let focal_length = self.focal;
+        let yaw_degrees = angles.yaw_degrees.clamp(-self.max_yaw, self.max_yaw);
         let half_usable_height = self.viewport_height / 2.0 - self.inset;
         let yaw_cosine = yaw_degrees.to_radians().cos();
         let max_pitch = (half_usable_height * yaw_cosine / focal_length)
             .atan()
             .to_degrees();
         let pitch_degrees = angles.pitch_degrees.clamp(-max_pitch, max_pitch);
-        AimAngles {
-            yaw_degrees,
-            pitch_degrees,
-        }
+        (
+            AimAngles {
+                yaw_degrees,
+                pitch_degrees,
+            },
+            yaw_cosine,
+        )
     }
 
     pub fn point(self, raw_angles: AimAngles) -> ProjectedPoint {
-        let angles = self.clamped(raw_angles);
+        self.project(raw_angles).1
+    }
+
+    pub fn project(self, raw_angles: AimAngles) -> (AimAngles, ProjectedPoint) {
+        let (angles, cosine) = self.constrained(raw_angles);
         let yaw = angles.yaw_degrees.to_radians();
         let pitch = angles.pitch_degrees.to_radians();
-        ProjectedPoint {
-            x: self.viewport_width / 2.0 + self.focal_length() * yaw.tan(),
-            y: self.viewport_height / 2.0 + self.focal_length() * pitch.tan() / yaw.cos(),
-        }
+        (
+            angles,
+            ProjectedPoint {
+                x: self.viewport_width / 2.0 + self.focal_length() * yaw.tan(),
+                y: self.viewport_height / 2.0 + self.focal_length() * pitch.tan() / cosine,
+            },
+        )
     }
 }
 

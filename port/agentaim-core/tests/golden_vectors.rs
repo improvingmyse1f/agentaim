@@ -470,3 +470,49 @@ mod parity_edges {
         assert_eq!(board.register_shot(true), 100);
     }
 }
+
+#[test]
+fn micro_flick_matches_frozen_vectors() {
+    use agentaim_core::{AimAngles, MicroFlick, PerspectiveProjection};
+
+    #[derive(Deserialize)]
+    struct Target {
+        center: VectorPoint,
+        diameter: f64,
+    }
+    #[derive(Deserialize)]
+    struct Step {
+        dx: f64,
+        dy: f64,
+        target: Target,
+        hit: bool,
+    }
+    #[derive(Deserialize)]
+    struct Script {
+        micro: Vec<Step>,
+    }
+
+    let script: Script =
+        serde_json::from_str(include_str!("../../../fixtures/gameplay-v1.json")).unwrap();
+    let camera = PerspectiveProjection::new(103.0, 1470.0, 956.0, 18.0).unwrap();
+    let mut rng = SplitMix64::new(42);
+    let mut drill = MicroFlick::new(&mut rng);
+    assert_eq!(script.micro.len(), 8);
+    for step in script.micro {
+        let target = drill.advance(
+            AimAngles {
+                yaw_degrees: step.dx,
+                pitch_degrees: step.dy,
+            },
+            camera,
+        );
+        assert!(close(target.center.x, step.target.center.x));
+        assert!(close(target.center.y, step.target.center.y));
+        assert!(close(target.diameter, step.target.diameter));
+        let hit = target.contains(AimPoint::new(735.0, 478.0));
+        assert_eq!(hit, step.hit);
+        if hit {
+            drill = MicroFlick::new(&mut rng);
+        }
+    }
+}

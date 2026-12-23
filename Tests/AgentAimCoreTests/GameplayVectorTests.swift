@@ -18,6 +18,13 @@ struct GameplayVectorFile: Codable {
     var rngDrawOrder: String
     var rngKnownAnswers: [RNGKnownAnswer]
     var cases: [GameplayVectorCase]
+    var micro: [MicroSample]
+}
+
+struct MicroSample: Codable {
+    let dx, dy: Double
+    let target: AimTarget
+    let hit: Bool
 }
 
 struct RNGKnownAnswer: Codable {
@@ -80,6 +87,22 @@ enum GameplayVectors {
     /// 开火点不是手写的常量：先取当前某只靶子的圆心（距离 0，必然命中），
     /// 再补一个屏幕角落（必然空枪）。这样生成出来的坐标是确定的，写进文件之后
     /// 就与靶位无关了 —— Rust 侧只当成一组字面量回放。
+    static func microReplay() -> [MicroSample] {
+        let camera = FPSPerspectiveProjection(horizontalFieldOfView: 103, viewportWidth: 1470,
+                                              viewportHeight: 956, inset: 18)!
+        var rng = SplitMix64(seed: 42)
+        var drill = MicroFlick(using: &rng)
+        var samples: [MicroSample] = []
+        for i in 0..<8 {
+            let delta = i.isMultiple(of: 2) ? FPSAimAngles() : drill.offset
+            let target = drill.move(by: delta, camera: camera)
+            let hit = target.contains(AimPoint(x: 735, y: 478))
+            samples.append(MicroSample(dx: delta.yawDegrees, dy: delta.pitchDegrees, target: target, hit: hit))
+            if hit { drill = MicroFlick(using: &rng) }
+        }
+        return samples
+    }
+
     static func makeCase(
         name: String,
         notes: String,
@@ -250,7 +273,8 @@ enum GameplayVectors {
                     capacity: 3,
                     seed: 3
                 )
-            ]
+            ],
+            micro: microReplay()
         )
     }
 }
@@ -303,6 +327,19 @@ struct GameplayVectorTests {
             }
 
             #expect(actual.totals == expected.totals, "\(testCase.name): 总分板不一致")
+        }
+    }
+
+    @Test func microFlickMatchesFrozenVectors() throws {
+        let expected = try GameplayVectors.load().micro
+        let actual = GameplayVectors.microReplay()
+        #expect(expected.count == 8)
+        for (a, b) in zip(actual, expected) {
+            expectClose(a.dx, b.dx, "yaw")
+            expectClose(a.dy, b.dy, "pitch")
+            expectClose(a.target.center, b.target.center, "micro center")
+            expectClose(a.target.diameter, b.target.diameter, "micro diameter")
+            #expect(a.hit == b.hit)
         }
     }
 

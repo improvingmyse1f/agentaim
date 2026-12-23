@@ -146,6 +146,8 @@ public struct FPSPerspectiveProjection: Equatable, Sendable {
     public let viewportWidth: Double
     public let viewportHeight: Double
     public let inset: Double
+    public let focalLength: Double
+    private let maxYaw: Double
 
     public init?(
         horizontalFieldOfView: Double,
@@ -170,15 +172,16 @@ public struct FPSPerspectiveProjection: Equatable, Sendable {
         self.viewportWidth = viewportWidth
         self.viewportHeight = viewportHeight
         self.inset = inset
-    }
-
-    public var focalLength: Double {
-        viewportWidth / (2 * tan(horizontalFieldOfView.radians / 2))
+        let focal = viewportWidth / (2 * tan(horizontalFieldOfView.radians / 2))
+        focalLength = focal
+        maxYaw = atan((viewportWidth / 2 - inset) / focal).degrees
     }
 
     public func clamped(_ angles: FPSAimAngles) -> FPSAimAngles {
-        let halfUsableWidth = viewportWidth / 2 - inset
-        let maxYaw = atan(halfUsableWidth / focalLength).degrees
+        constrained(angles).angles
+    }
+
+    private func constrained(_ angles: FPSAimAngles) -> (angles: FPSAimAngles, cosine: Double) {
         let yaw = min(maxYaw, max(-maxYaw, angles.yawDegrees))
 
         // 完整的透视投影里 y = f * tan(pitch) / cos(yaw)。所以垂直可用角度会随 yaw
@@ -187,16 +190,21 @@ public struct FPSPerspectiveProjection: Equatable, Sendable {
         let yawCosine = cos(yaw.radians)
         let maxPitch = atan(halfUsableHeight * yawCosine / focalLength).degrees
         let pitch = min(maxPitch, max(-maxPitch, angles.pitchDegrees))
-        return FPSAimAngles(yawDegrees: yaw, pitchDegrees: pitch)
+        return (FPSAimAngles(yawDegrees: yaw, pitchDegrees: pitch), yawCosine)
     }
 
     public func point(for rawAngles: FPSAimAngles) -> FPSProjectedPoint {
-        let angles = clamped(rawAngles)
+        project(rawAngles).point
+    }
+
+    /// 逐个处理输入计数，状态与显示使用同一次边界约束，避免反向移动的死区。
+    public func project(_ rawAngles: FPSAimAngles) -> (angles: FPSAimAngles, point: FPSProjectedPoint) {
+        let (angles, cosine) = constrained(rawAngles)
         let yaw = angles.yawDegrees.radians
         let pitch = angles.pitchDegrees.radians
         let x = viewportWidth / 2 + focalLength * tan(yaw)
-        let y = viewportHeight / 2 + focalLength * tan(pitch) / cos(yaw)
-        return FPSProjectedPoint(x: x, y: y)
+        let y = viewportHeight / 2 + focalLength * tan(pitch) / cosine
+        return (angles, FPSProjectedPoint(x: x, y: y))
     }
 }
 

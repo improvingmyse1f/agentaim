@@ -1,10 +1,14 @@
 #![allow(static_mut_refs)]
 
+mod history;
 use agentaim_core::{
-    AimAngles, AimPoint, DisplayMode, GameProfile, PerspectiveProjection, ScoreBoard, Sensitivity,
-    SplitMix64, TargetField, TargetFieldParameters,
+    AimAngles, AimPoint, DisplayMode, GameProfile, MicroFlick, PerspectiveProjection, RoundStats,
+    Sensitivity, SplitMix64, TargetField, TargetFieldParameters, TrainingHistory,
 };
+use agentaim_windows::avatar::Avatar;
+use agentaim_windows::dwell::{Action, Dwell};
 use agentaim_windows::event::{HookEvent, IPC_MAGIC, MAXIMUM_EVENT_BYTES};
+use history::{HistoryEntry, HISTORY_CLASS};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -15,10 +19,10 @@ use windows_sys::Win32::Foundation::{
     GetLastError, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetStockObject, InvalidateRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
-    DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, PAINTSTRUCT, PS_SOLID,
-    TRANSPARENT, WHITE_BRUSH,
+    AngleArc, BeginPaint, CreatePen, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    GetStockObject, InvalidateRect, LineTo, MoveToEx, RectVisible, ScreenToClient, SelectObject,
+    SetBkMode, SetDCBrushColor, SetTextColor, DC_BRUSH, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    HBRUSH, HDC, NULL_PEN, PAINTSTRUCT, PS_SOLID, TRANSPARENT, WHITE_BRUSH,
 };
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,10 +30,10 @@ use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
-    RIDEV_INPUTSINK, RIDEV_NOLEGACY, RID_INPUT, RIM_TYPEMOUSE,
+    RIDEV_INPUTSINK, RIDEV_NOLEGACY, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
@@ -41,6 +45,19 @@ const WINDOW_CLASS: &str = "AgentAimOverlayWindow";
 const SETTINGS_CLASS: &str = "AgentAimSettingsWindow";
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
+const MARKER_TIMER: usize = 2;
+const ID_MICRO: usize = 104;
+const ID_HISTORY: usize = 105;
+const ID_IMPORT: usize = 106;
+const ID_RESTORE: usize = 107;
+const ID_DOT: i32 = 1007;
+const ID_COOL: i32 = 1008;
+const ID_SOLID: i32 = 1009;
+const ID_CONVERSION: i32 = 1010;
+const INK: COLORREF = rgb(11, 16, 24);
+const CORAL: COLORREF = rgb(255, 64, 54);
+const MINT: COLORREF = rgb(89, 255, 212);
+const WHITE: COLORREF = rgb(255, 255, 255);
 const TARGET_COUNT: usize = 3;
 const AIM_INSET: f64 = 18.0;
 const ID_START: usize = 100;
@@ -71,6 +88,11 @@ struct Settings {
     display_mode: String,
     auto_start_on_agent_work: bool,
     launch_at_login: bool,
+    dot: bool,
+    cool: bool,
+    solid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avatar: Option<String>,
 }
 
 impl Default for Settings {
@@ -82,6 +104,10 @@ impl Default for Settings {
             display_mode: "16:9".to_owned(),
             auto_start_on_agent_work: false,
             launch_at_login: false,
+            dot: false,
+            cool: false,
+            solid: false,
+            avatar: None,
         }
     }
 }
@@ -136,10 +162,7 @@ impl Settings {
 
 enum Mode {
     Idle,
-    Armed {
-        shown_at: Instant,
-        hover_started: Option<Instant>,
-    },
+    Armed(Dwell),
     Playing,
 }
 
@@ -150,16 +173,26 @@ struct AppState {
     settings: Settings,
     field: TargetField,
     rng: SplitMix64,
-    board: ScoreBoard,
+    stats: RoundStats,
+    history: TrainingHistory<HistoryEntry>,
+    history_hwnd: HWND,
+    saved_avatar: Option<Avatar>,
+    draft_avatar: Option<Avatar>,
+    round_avatar: Option<Avatar>,
     aim_angles: AimAngles,
     crosshair: AimPoint,
     round_started: Instant,
     last_activity: Instant,
     last_elapsed_second: u64,
-    last_paint_request: Instant,
+    projection: Option<PerspectiveProjection>,
+    round_sensitivity: Sensitivity,
     saved_cursor: POINT,
     cursor_hidden: bool,
-    last_agent_status: String,
+    drill: Option<MicroFlick>,
+    marker: Option<(AimPoint, bool)>,
+    dot: bool,
+    cool: bool,
+    solid: bool,
     tray_icon: NOTIFYICONDATAW,
 }
 
@@ -170,19 +203,29 @@ impl AppState {
             hwnd,
             settings_hwnd: null_mut(),
             mode: Mode::Idle,
+            saved_avatar: settings.avatar.as_deref().and_then(Avatar::decode),
             settings,
             field: TargetField::new(1.0, 1.0, TARGET_COUNT, TargetFieldParameters::default()),
             rng: SplitMix64::new(seed()),
-            board: ScoreBoard::new(),
+            stats: RoundStats::new(false),
+            history: TrainingHistory::default(),
+            history_hwnd: null_mut(),
+            draft_avatar: None,
+            round_avatar: None,
             aim_angles: AimAngles::default(),
             crosshair: AimPoint::ZERO,
             round_started: now,
             last_activity: now,
             last_elapsed_second: 0,
-            last_paint_request: now,
+            projection: None,
+            round_sensitivity: Sensitivity::default_tactical(),
             saved_cursor: POINT { x: 0, y: 0 },
             cursor_hidden: false,
-            last_agent_status: "Agent idle".to_owned(),
+            drill: None,
+            marker: None,
+            dot: false,
+            cool: false,
+            solid: false,
             tray_icon: NOTIFYICONDATAW::default(),
         }
     }
@@ -217,37 +260,98 @@ impl AppState {
             height,
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-        self.mode = Mode::Armed {
-            shown_at: Instant::now(),
-            hover_started: None,
-        };
+        if SetTimer(self.hwnd, TIMER_ID, 50, None) == 0 {
+            self.end_round();
+            return;
+        }
+        self.mode = Mode::Armed(Dwell::new(
+            Instant::now(),
+            inside_ring(self.hwnd).unwrap_or(true),
+        ));
         ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         InvalidateRect(self.hwnd, null(), 1);
     }
 
-    unsafe fn begin_round(&mut self) {
+    unsafe fn begin_round(&mut self, micro: bool) {
         if self.is_playing() {
             return;
         }
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        // A fixed sight must never be placed on a bezel or in a virtual desktop gap.
+        let x = if micro {
+            0
+        } else {
+            GetSystemMetrics(SM_XVIRTUALSCREEN)
+        };
+        let y = if micro {
+            0
+        } else {
+            GetSystemMetrics(SM_YVIRTUALSCREEN)
+        };
+        let width = GetSystemMetrics(if micro {
+            SM_CXSCREEN
+        } else {
+            SM_CXVIRTUALSCREEN
+        })
+        .max(1);
+        let height = GetSystemMetrics(if micro {
+            SM_CYSCREEN
+        } else {
+            SM_CYVIRTUALSCREEN
+        })
+        .max(1);
+        if GetCursorPos(&mut self.saved_cursor) == 0 || register_raw_input(self.hwnd).is_err() {
+            self.end_round();
+            show_fatal_error("Cannot access mouse input. Training was cancelled.");
+            return;
+        }
+        if SetTimer(self.hwnd, TIMER_ID, 1000, None) == 0 {
+            let _ = register_raw_input(null_mut());
+            self.end_round();
+            return;
+        }
+        self.round_sensitivity = self.settings.sensitivity();
+        self.projection = PerspectiveProjection::new(
+            self.round_sensitivity
+                .profile
+                .horizontal_field_of_view(self.settings.display_mode()),
+            width as f64,
+            height as f64,
+            AIM_INSET,
+        );
         self.field.screen_width = width as f64;
         self.field.screen_height = height as f64;
         self.field.reset();
         self.rng = SplitMix64::new(seed());
-        for index in 0..TARGET_COUNT {
-            self.field.spawn(index, &mut self.rng);
+        self.stats = RoundStats::new(micro);
+        self.dot = self.settings.dot;
+        self.cool = self.settings.cool;
+        self.solid = self.settings.solid;
+        self.round_avatar = self.saved_avatar.clone();
+        if !self.history_hwnd.is_null() {
+            ShowWindow(self.history_hwnd, SW_HIDE);
         }
-        self.board.reset();
+        self.drill = None;
+        if micro {
+            let Some(camera) = self.projection else {
+                let _ = register_raw_input(null_mut());
+                KillTimer(self.hwnd, TIMER_ID);
+                self.end_round();
+                return;
+            };
+            let mut drill = MicroFlick::new(&mut self.rng);
+            self.field
+                .place(0, drill.advance(AimAngles::default(), camera));
+            self.drill = Some(drill);
+        } else {
+            for index in 0..TARGET_COUNT {
+                self.field.spawn(index, &mut self.rng);
+            }
+        }
         self.aim_angles = AimAngles::default();
         self.crosshair = AimPoint::new(width as f64 / 2.0, height as f64 / 2.0);
         self.round_started = Instant::now();
         self.last_activity = self.round_started;
         self.last_elapsed_second = 0;
-        self.last_paint_request = self.round_started;
-        GetCursorPos(&mut self.saved_cursor);
 
         let style = ((GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32)
             & !(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE))
@@ -279,7 +383,10 @@ impl AppState {
             right: center.x + 1,
             bottom: center.y + 1,
         };
-        ClipCursor(&clip);
+        if ClipCursor(&clip) == 0 {
+            self.end_round();
+            return;
+        }
         while ShowCursor(0) >= 0 {}
         self.cursor_hidden = true;
         InvalidateRect(self.hwnd, null(), 1);
@@ -287,11 +394,14 @@ impl AppState {
 
     unsafe fn end_round(&mut self) {
         let was_playing = self.is_playing();
-        if !was_playing && !matches!(self.mode, Mode::Armed { .. }) {
+        if !was_playing && !matches!(self.mode, Mode::Armed(_)) {
             return;
         }
         self.mode = Mode::Idle;
+        self.clear_marker();
+        KillTimer(self.hwnd, TIMER_ID);
         if was_playing {
+            let _ = register_raw_input(null_mut());
             ClipCursor(null());
             if self.cursor_hidden {
                 while ShowCursor(1) < 0 {}
@@ -300,59 +410,67 @@ impl AppState {
             SetCursorPos(self.saved_cursor.x, self.saved_cursor.y);
         }
         ShowWindow(self.hwnd, SW_HIDE);
+        if was_playing {
+            let entry = HistoryEntry {
+                elapsed: self.round_started.elapsed(),
+                sensitivity: self.round_sensitivity,
+                avatar: self.round_avatar.take(),
+            };
+            self.history.record(
+                std::mem::replace(&mut self.stats, RoundStats::new(false)),
+                entry,
+            );
+        }
     }
 
     unsafe fn process_raw_input(&mut self, lparam: LPARAM) {
         if !self.is_playing() {
             return;
         }
-        let mut size = 0u32;
-        if GetRawInputData(
+        // Only a mouse is registered. Use the aligned fixed-size buffer directly.
+        let mut raw = RAWINPUT::default();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let received = GetRawInputData(
             lparam as _,
             RID_INPUT,
-            null_mut(),
+            (&mut raw as *mut RAWINPUT).cast(),
             &mut size,
             size_of::<windows_sys::Win32::UI::Input::RAWINPUTHEADER>() as u32,
-        ) == u32::MAX
-            || size == 0
-        {
-            return;
-        }
-        let mut buffer = vec![0u8; size as usize];
-        if GetRawInputData(
-            lparam as _,
-            RID_INPUT,
-            buffer.as_mut_ptr() as *mut c_void,
-            &mut size,
-            size_of::<windows_sys::Win32::UI::Input::RAWINPUTHEADER>() as u32,
-        ) != size
-        {
-            return;
-        }
-        let raw = &*(buffer.as_ptr() as *const RAWINPUT);
-        if raw.header.dwType != RIM_TYPEMOUSE {
+        );
+        if received != size_of::<RAWINPUT>() as u32 || raw.header.dwType != RIM_TYPEMOUSE {
             return;
         }
         let mouse = raw.data.mouse;
-        self.last_activity = Instant::now();
-        let is_relative = mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0;
-        if is_relative && (mouse.lLastX != 0 || mouse.lLastY != 0) {
-            let sensitivity = self.settings.sensitivity();
-            let delta = sensitivity.angle_delta(mouse.lLastX as f64, mouse.lLastY as f64);
-            self.aim_angles.yaw_degrees += delta.yaw_degrees;
-            self.aim_angles.pitch_degrees += delta.pitch_degrees;
-            let fov = sensitivity
-                .profile
-                .horizontal_field_of_view(self.settings.display_mode());
-            if let Some(projection) = PerspectiveProjection::new(
-                fov,
-                self.field.screen_width,
-                self.field.screen_height,
-                AIM_INSET,
-            ) {
-                self.aim_angles = projection.clamped(self.aim_angles);
-                let point = projection.point(self.aim_angles);
-                self.crosshair = AimPoint::new(point.x, point.y);
+        if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+            self.last_activity = Instant::now();
+            let delta = self
+                .round_sensitivity
+                .angle_delta(mouse.lLastX as f64, mouse.lLastY as f64);
+            if let Some(projection) = self.projection {
+                if let Some(drill) = &mut self.drill {
+                    let next = drill.advance(delta, projection);
+                    let current = target_rect(next);
+                    if let Some(old) = self.field.target(0) {
+                        let previous = target_rect(old);
+                        if previous.left != current.left || previous.top != current.top {
+                            InvalidateRect(self.hwnd, &previous, 0);
+                            InvalidateRect(self.hwnd, &current, 0);
+                        }
+                    }
+                    self.field.place(0, next);
+                } else {
+                    self.aim_angles.yaw_degrees += delta.yaw_degrees;
+                    self.aim_angles.pitch_degrees += delta.pitch_degrees;
+                    let (angles, point) = projection.project(self.aim_angles);
+                    self.aim_angles = angles;
+                    let previous = dot_rect(self.crosshair);
+                    self.crosshair = AimPoint::new(point.x, point.y);
+                    let current = dot_rect(self.crosshair);
+                    if previous.left != current.left || previous.top != current.top {
+                        InvalidateRect(self.hwnd, &previous, 0);
+                        InvalidateRect(self.hwnd, &current, 0);
+                    }
+                }
             }
         }
         let buttons = mouse.Anonymous.Anonymous.usButtonFlags as u32;
@@ -363,20 +481,54 @@ impl AppState {
         if buttons & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
             self.fire();
         }
-        if self.last_paint_request.elapsed() >= Duration::from_millis(8)
-            || buttons & RI_MOUSE_LEFT_BUTTON_DOWN != 0
-        {
-            self.last_paint_request = Instant::now();
-            InvalidateRect(self.hwnd, null(), 0);
+    }
+
+    unsafe fn fire(&mut self) {
+        self.last_activity = Instant::now();
+        let elapsed = self.round_started.elapsed();
+        let hit = match &self.round_avatar {
+            Some(avatar) => self.stats.fire(
+                self.crosshair,
+                &self.field,
+                elapsed,
+                Some(&|point, target| avatar.contains(point, target)),
+            ),
+            None => self.stats.fire(self.crosshair, &self.field, elapsed, None),
+        };
+        if let Some(index) = hit {
+            if let Some(target) = self.field.target(index) {
+                InvalidateRect(self.hwnd, &target_rect(target), 0);
+            }
+            let next = if let (Some(drill), Some(camera)) = (&mut self.drill, self.projection) {
+                *drill = MicroFlick::new(&mut self.rng);
+                let next = drill.advance(AimAngles::default(), camera);
+                self.field.place(0, next);
+                next
+            } else {
+                self.field.spawn(index, &mut self.rng)
+            };
+            InvalidateRect(self.hwnd, &target_rect(next), 0);
+        }
+        let h = self.field.screen_height as i32;
+        let scores = RECT {
+            left: 99,
+            top: h - 46,
+            right: 256,
+            bottom: h - 18,
+        };
+        InvalidateRect(self.hwnd, &scores, 0);
+        self.clear_marker();
+        let duration = if hit.is_some() { 120 } else { 150 };
+        if SetTimer(self.hwnd, MARKER_TIMER, duration, None) != 0 {
+            self.marker = Some((self.crosshair, hit.is_some()));
+            InvalidateRect(self.hwnd, &area(self.crosshair, 18), 0);
         }
     }
 
-    fn fire(&mut self) {
-        self.last_activity = Instant::now();
-        let hit = self.field.hit_test(self.crosshair);
-        self.board.register_shot(hit.is_some());
-        if let Some(index) = hit {
-            self.field.spawn(index, &mut self.rng);
+    unsafe fn clear_marker(&mut self) {
+        if let Some((point, _)) = self.marker.take() {
+            KillTimer(self.hwnd, MARKER_TIMER);
+            InvalidateRect(self.hwnd, &area(point, 18), 0);
         }
     }
 
@@ -390,34 +542,30 @@ impl AppState {
                     let elapsed = self.round_started.elapsed().as_secs();
                     if elapsed != self.last_elapsed_second {
                         self.last_elapsed_second = elapsed;
-                        InvalidateRect(self.hwnd, null(), 0);
+                        let height = self.field.screen_height as i32;
+                        let clock = RECT {
+                            left: 24,
+                            top: height - 46,
+                            right: 96,
+                            bottom: height - 18,
+                        };
+                        InvalidateRect(self.hwnd, &clock, 0);
                     }
                 }
             }
-            Mode::Armed {
-                shown_at,
-                hover_started,
-            } => {
-                if shown_at.elapsed() >= Duration::from_secs(10) {
+            Mode::Armed(ring) => {
+                let Some(inside) = inside_ring(self.hwnd) else {
                     self.end_round();
                     return;
-                }
-                let mut point = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut point);
-                ScreenToClient(self.hwnd, &mut point);
-                let dx = point.x - 40;
-                let dy = point.y - 40;
-                let inside = dx * dx + dy * dy <= 28 * 28;
-                if inside {
-                    let started = hover_started.get_or_insert_with(Instant::now);
-                    if started.elapsed() >= Duration::from_secs(2) {
-                        self.begin_round();
-                        return;
+                };
+                match ring.sample(Instant::now(), inside) {
+                    Action::Wait => (),
+                    Action::Repaint => {
+                        InvalidateRect(self.hwnd, null(), 0);
                     }
-                } else {
-                    *hover_started = None;
+                    Action::Dismiss => self.end_round(),
+                    Action::Start => self.begin_round(false),
                 }
-                InvalidateRect(self.hwnd, null(), 0);
             }
         }
     }
@@ -435,18 +583,41 @@ impl AppState {
             return false;
         };
         if event.requests_attention() {
-            self.last_agent_status = "Agent needs you".to_owned();
             self.end_round();
-        } else if event.starts_new_work() {
-            self.last_agent_status = format!("{} working", event.provider);
-            if self.settings.auto_start_on_agent_work {
-                self.arm();
-            }
-        } else {
-            self.last_agent_status = format!("{} working", event.provider);
+        } else if event.starts_new_work() && self.settings.auto_start_on_agent_work {
+            self.arm();
         }
         true
     }
+}
+
+unsafe fn inside_ring(hwnd: HWND) -> Option<bool> {
+    let mut point = POINT::default();
+    if GetCursorPos(&mut point) == 0 || ScreenToClient(hwnd, &mut point) == 0 {
+        return None;
+    }
+    let dx = point.x as i64 - 40;
+    let dy = point.y as i64 - 40;
+    Some(dx * dx + dy * dy <= 28 * 28)
+}
+
+fn dot_rect(point: AimPoint) -> RECT {
+    area(point, 10)
+}
+
+fn area(point: AimPoint, radius: i32) -> RECT {
+    let x = point.x.round() as i32;
+    let y = point.y.round() as i32;
+    RECT {
+        left: x - radius,
+        top: y - radius,
+        right: x + radius,
+        bottom: y + radius,
+    }
+}
+
+fn target_rect(target: agentaim_core::AimTarget) -> RECT {
+    area(target.center, target.radius().ceil() as i32 + 2)
 }
 
 pub fn run() -> Result<(), String> {
@@ -458,6 +629,7 @@ pub fn run() -> Result<(), String> {
         }
         register_class(instance, WINDOW_CLASS, Some(overlay_proc))?;
         register_class(instance, SETTINGS_CLASS, Some(settings_proc))?;
+        register_class(instance, HISTORY_CLASS, Some(history::procedure))?;
         let class_name = wide(WINDOW_CLASS);
         let title = wide("AgentAim");
         let hwnd = CreateWindowExW(
@@ -479,15 +651,23 @@ pub fn run() -> Result<(), String> {
         }
         SetLayeredWindowAttributes(hwnd, COLOR_KEY, 0, LWA_COLORKEY);
         APP = Some(AppState::new(hwnd, Settings::load()));
-        register_raw_input(hwnd)?;
         add_tray_icon()?;
-        SetTimer(hwnd, TIMER_ID, 50, None);
         if let Some(app) = APP.as_mut() {
             app.arm();
         }
 
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            let panels = APP
+                .as_ref()
+                .map(|a| [a.settings_hwnd, a.history_hwnd])
+                .unwrap_or_default();
+            if panels
+                .iter()
+                .any(|&hwnd| !hwnd.is_null() && IsDialogMessageW(hwnd, &message) != 0)
+            {
+                continue;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -524,13 +704,40 @@ unsafe extern "system" fn overlay_proc(
             if let Some(app) = APP.as_mut() {
                 app.process_raw_input(lparam);
             }
-            0
+            DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_KEYDOWN => {
-            if matches!(wparam as u32, value if value == VK_ESCAPE as u32 || value == 0x51) {
-                if let Some(app) = APP.as_mut() {
+            if let Some(app) = APP.as_mut().filter(|a| a.is_playing()) {
+                let key = wparam as u32;
+                if key == VK_ESCAPE as u32 || key == 0x51 {
                     app.end_round();
+                } else if lparam & (1 << 30) == 0 {
+                    match key {
+                        0x43 => {
+                            app.dot = !app.dot;
+                            InvalidateRect(hwnd, &dot_rect(app.crosshair), 0);
+                        }
+                        0x54 if app.round_avatar.is_none() => {
+                            app.cool = !app.cool;
+                            for i in 0..TARGET_COUNT {
+                                if let Some(t) = app.field.target(i) {
+                                    InvalidateRect(hwnd, &target_rect(t), 0);
+                                }
+                            }
+                        }
+                        0x42 => {
+                            app.solid = !app.solid;
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        _ => {}
+                    }
                 }
+            }
+            0
+        }
+        WM_TIMER if wparam == MARKER_TIMER => {
+            if let Some(app) = APP.as_mut() {
+                app.clear_marker();
             }
             0
         }
@@ -572,155 +779,204 @@ unsafe fn paint(hwnd: HWND) {
     let dc = BeginPaint(hwnd, &mut paint);
     let mut client: RECT = zeroed();
     GetClientRect(hwnd, &mut client);
-    let background = CreateSolidBrush(COLOR_KEY);
-    FillRect(dc, &client, background);
-    DeleteObject(background);
-
-    let Some(app) = APP.as_ref() else {
-        EndPaint(hwnd, &paint);
-        return;
-    };
-    match &app.mode {
-        Mode::Idle => {}
-        Mode::Armed { hover_started, .. } => {
-            let base_pen = CreatePen(PS_SOLID, 4, rgb(130, 140, 150));
-            let old_pen = SelectObject(dc, base_pen);
-            let hollow = GetStockObject(5);
-            let old_brush = SelectObject(dc, hollow);
-            Ellipse(dc, 12, 12, 68, 68);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            DeleteObject(base_pen);
-            if let Some(started) = hover_started {
-                let progress = (started.elapsed().as_secs_f64() / 2.0).clamp(0.0, 1.0);
-                let pen = CreatePen(PS_SOLID, 5, rgb(48, 214, 255));
-                let old = SelectObject(dc, pen);
-                let inset = (18.0 * (1.0 - progress)) as i32;
-                Ellipse(dc, 12 + inset, 12 + inset, 68 - inset, 68 - inset);
-                SelectObject(dc, old);
-                DeleteObject(pen);
+    let brush = GetStockObject(DC_BRUSH);
+    let old_brush = SelectObject(dc, brush);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    let solid = APP.as_ref().is_some_and(|a| a.solid && a.is_playing());
+    SetDCBrushColor(dc, if solid { rgb(26, 32, 41) } else { COLOR_KEY });
+    FillRect(dc, &paint.rcPaint, brush);
+    if let Some(app) = APP.as_ref() {
+        match &app.mode {
+            Mode::Idle => {}
+            Mode::Armed(ring) => {
+                disk(dc, 40, 40, 28, INK);
+                disk(dc, 40, 40, 26, rgb(81, 88, 101));
+                disk(dc, 40, 40, 23, INK);
+                arcs(dc, 40, 40, 10, WHITE, 2);
+                disk(dc, 40, 40, 4, CORAL);
+                if let Some(progress) = ring.progress(Instant::now()) {
+                    let pen = CreatePen(PS_SOLID, 3, MINT);
+                    let old = SelectObject(dc, pen);
+                    MoveToEx(dc, 40, 15, null_mut());
+                    AngleArc(dc, 40, 40, 25, 90.0, -360.0 * progress as f32);
+                    SelectObject(dc, old);
+                    DeleteObject(pen);
+                }
             }
+            Mode::Playing => paint_game(dc, &client, app),
         }
-        Mode::Playing => paint_game(dc, &client, app),
     }
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
     EndPaint(hwnd, &paint);
 }
 
-unsafe fn paint_game(dc: windows_sys::Win32::Graphics::Gdi::HDC, client: &RECT, app: &AppState) {
-    for target in app.field.snapshot() {
-        let radius = target.diameter / 2.0;
-        let brush = CreateSolidBrush(rgb(31, 210, 235));
-        let pen = CreatePen(PS_SOLID, 3, rgb(235, 255, 255));
-        let old_brush = SelectObject(dc, brush);
-        let old_pen = SelectObject(dc, pen);
-        Ellipse(
+unsafe fn disk(dc: HDC, x: i32, y: i32, radius: i32, color: COLORREF) {
+    SetDCBrushColor(dc, color);
+    Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
+}
+
+unsafe fn arcs(dc: HDC, x: i32, y: i32, radius: u32, color: COLORREF, width: i32) {
+    let pen = CreatePen(PS_SOLID, width, color);
+    let old = SelectObject(dc, pen);
+    for i in 0..4 {
+        let angle = (i * 90 + 18) as f32;
+        let (sin, cos) = angle.to_radians().sin_cos();
+        MoveToEx(
             dc,
-            (target.center.x - radius) as i32,
-            (target.center.y - radius) as i32,
-            (target.center.x + radius) as i32,
-            (target.center.y + radius) as i32,
+            x + (cos * radius as f32).round() as i32,
+            y - (sin * radius as f32).round() as i32,
+            null_mut(),
         );
-        SelectObject(dc, old_pen);
-        SelectObject(dc, old_brush);
-        DeleteObject(pen);
-        DeleteObject(brush);
+        AngleArc(dc, x, y, radius, angle, 54.0);
     }
-
-    let shadow = CreateSolidBrush(rgb(25, 25, 25));
-    let old = SelectObject(dc, shadow);
-    Ellipse(
-        dc,
-        app.crosshair.x as i32 - 5,
-        app.crosshair.y as i32 - 5,
-        app.crosshair.x as i32 + 5,
-        app.crosshair.y as i32 + 5,
-    );
     SelectObject(dc, old);
-    DeleteObject(shadow);
-    let dot = CreateSolidBrush(rgb(255, 255, 255));
-    let old = SelectObject(dc, dot);
-    Ellipse(
-        dc,
-        app.crosshair.x as i32 - 3,
-        app.crosshair.y as i32 - 3,
-        app.crosshair.x as i32 + 3,
-        app.crosshair.y as i32 + 3,
-    );
-    SelectObject(dc, old);
-    DeleteObject(dot);
+    DeleteObject(pen);
+}
 
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, rgb(235, 245, 250));
-    draw_text(
+unsafe fn paint_target(dc: HDC, x: i32, y: i32, r: i32, cool: bool, avatar: Option<&Avatar>) {
+    if let Some(avatar) = avatar {
+        avatar.draw(dc, x, y, r);
+        return;
+    }
+    let edge = (r / 14).max(1);
+    disk(dc, x, y, r, INK);
+    disk(dc, x, y, r - edge, WHITE);
+    disk(
         dc,
-        &format!("Score  {}", app.board.score()),
-        32,
-        28,
-        260,
-        30,
-        DT_LEFT,
+        x,
+        y,
+        (r - 2 * edge).max(1),
+        if cool { rgb(8, 209, 245) } else { CORAL },
     );
-    draw_text(
+    disk(
         dc,
-        &format!("Streak  {}", app.board.streak()),
-        client.right - 280,
-        28,
-        240,
-        30,
-        DT_RIGHT,
-    );
-    let elapsed = app.round_started.elapsed().as_secs();
-    draw_text(
-        dc,
-        &format!("{}:{:02}", elapsed / 60, elapsed % 60),
-        32,
-        client.bottom - 48,
-        140,
-        28,
-        DT_LEFT,
-    );
-    draw_text(
-        dc,
-        &app.last_agent_status,
-        client.right / 2 - 180,
-        client.bottom - 48,
-        360,
-        28,
-        DT_CENTER,
-    );
-    draw_text(
-        dc,
-        "Esc / Q / right click to exit",
-        client.right - 360,
-        client.bottom - 48,
-        328,
-        28,
-        DT_RIGHT,
+        x,
+        y,
+        (r / 6).max(1),
+        if cool {
+            rgb(10, 150, 182)
+        } else {
+            rgb(185, 50, 47)
+        },
     );
 }
 
-unsafe fn draw_text(
-    dc: windows_sys::Win32::Graphics::Gdi::HDC,
-    text: &str,
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
-    format: u32,
-) {
-    let text = wide(text);
-    let mut rect = RECT {
-        left,
-        top,
-        right: left + width,
-        bottom: top + height,
+unsafe fn paint_sight(dc: HDC, x: i32, y: i32, dot: bool) {
+    if dot {
+        disk(dc, x, y, 3, INK);
+        disk(dc, x, y, 2, WHITE);
+    } else {
+        for (edge, color) in [(1, INK), (0, WHITE)] {
+            SetDCBrushColor(dc, color);
+            for (l, t, r, b) in [
+                (3, -1, 8, 1),
+                (-8, -1, -3, 1),
+                (-1, 3, 1, 8),
+                (-1, -8, 1, -3),
+            ] {
+                let rect = RECT {
+                    left: x + l - edge,
+                    top: y + t - edge,
+                    right: x + r + edge,
+                    bottom: y + b + edge,
+                };
+                FillRect(dc, &rect, GetStockObject(DC_BRUSH));
+            }
+        }
+    }
+}
+
+unsafe fn paint_game(dc: HDC, client: &RECT, app: &AppState) {
+    for index in 0..TARGET_COUNT {
+        let Some(target) = app.field.target(index) else {
+            continue;
+        };
+        if RectVisible(dc, &target_rect(target)) == 0 {
+            continue;
+        }
+        let x = target.center.x.round() as i32;
+        let y = target.center.y.round() as i32;
+        let r = target.radius().round() as i32;
+        paint_target(dc, x, y, r, app.cool, app.round_avatar.as_ref());
+    }
+    if let Some((point, hit)) = app.marker {
+        if RectVisible(dc, &area(point, 18)) != 0 {
+            let x = point.x.round() as i32;
+            let y = point.y.round() as i32;
+            for (width, color) in [(4, INK), (2, if hit { MINT } else { rgb(255, 173, 74) })] {
+                if hit {
+                    arcs(dc, x, y, 13, color, width);
+                } else {
+                    let pen = CreatePen(PS_SOLID, width, color);
+                    let old = SelectObject(dc, pen);
+                    for (u, v) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                        MoveToEx(dc, x + u * 5, y + v * 5, null_mut());
+                        LineTo(dc, x + u * 9, y + v * 9);
+                    }
+                    SelectObject(dc, old);
+                    DeleteObject(pen);
+                }
+            }
+        }
+    }
+    if RectVisible(dc, &dot_rect(app.crosshair)) != 0 {
+        let x = app.crosshair.x.round() as i32;
+        let y = app.crosshair.y.round() as i32;
+        paint_sight(dc, x, y, app.dot);
+    }
+    let y = client.bottom - 46;
+    let clock = RECT {
+        left: 24,
+        top: y,
+        right: 96,
+        bottom: y + 28,
     };
+    let rate = RECT {
+        left: 99,
+        top: y,
+        right: 256,
+        bottom: y + 28,
+    };
+    let exit = RECT {
+        left: client.right - 130,
+        top: y,
+        right: client.right - 24,
+        bottom: y + 28,
+    };
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, WHITE);
+    SetDCBrushColor(dc, INK);
+    if RectVisible(dc, &clock) != 0 {
+        let elapsed = app.round_started.elapsed().as_secs();
+        draw_text(dc, &format!("{}:{:02}", elapsed / 60, elapsed % 60), clock);
+    }
+    if RectVisible(dc, &rate) != 0 {
+        let text = if app.stats.board.shots() == 0 {
+            "0/0   —".to_owned()
+        } else {
+            format!(
+                "{}/{}   {:.0}%",
+                app.stats.board.hits(),
+                app.stats.board.shots(),
+                app.stats.board.accuracy() * 100.0
+            )
+        };
+        draw_text(dc, &text, rate);
+    }
+    if RectVisible(dc, &exit) != 0 {
+        draw_text(dc, "Esc  Exit", exit);
+    }
+}
+
+unsafe fn draw_text(dc: HDC, text: &str, mut rect: RECT) {
+    FillRect(dc, &rect, GetStockObject(DC_BRUSH));
     DrawTextW(
         dc,
-        text.as_ptr(),
+        wide(text).as_ptr(),
         -1,
         &mut rect,
-        format | DT_SINGLELINE | DT_VCENTER,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
     );
 }
 
@@ -759,7 +1015,7 @@ unsafe fn handle_tray(hwnd: HWND, message: u32) {
         show_tray_menu(hwnd);
     } else if message == WM_LBUTTONDBLCLK {
         if let Some(app) = APP.as_mut() {
-            app.begin_round();
+            app.begin_round(false);
         }
     }
 }
@@ -769,7 +1025,13 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
+    if let Some((stats, _)) = APP.as_ref().and_then(|app| app.history.rounds().front()) {
+        append_menu(menu, MF_STRING | MF_GRAYED, 0, &history::summary(stats));
+        append_menu(menu, MF_SEPARATOR, 0, "");
+    }
     append_menu(menu, MF_STRING, ID_START, "Start training");
+    append_menu(menu, MF_STRING, ID_MICRO, "Micro flicks");
+    append_menu(menu, MF_STRING, ID_HISTORY, "Training history…");
     append_menu(menu, MF_STRING, ID_SETTINGS, "Settings…");
     append_menu(menu, MF_SEPARATOR, 0, "");
     let checked = APP
@@ -803,11 +1065,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
 unsafe fn handle_command(command: usize) {
     match command {
-        ID_START => {
+        ID_START | ID_MICRO => {
             if let Some(app) = APP.as_mut() {
-                app.begin_round();
+                app.begin_round(command == ID_MICRO);
             }
         }
+        ID_HISTORY => history::show(),
         ID_SETTINGS => show_settings(),
         ID_AUTOSTART => {
             if let Some(app) = APP.as_mut() {
@@ -824,31 +1087,43 @@ unsafe fn handle_command(command: usize) {
     }
 }
 
+unsafe fn create_panel(class: &str, title: &str, width: i32, height: i32) -> HWND {
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let mut bounds = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    AdjustWindowRectEx(&mut bounds, style, 0, WS_EX_DLGMODALFRAME);
+    CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        wide(class).as_ptr(),
+        wide(title).as_ptr(),
+        style,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null_mut(),
+    )
+}
+
 unsafe fn show_settings() {
     let Some(app) = APP.as_mut() else { return };
     if !app.settings_hwnd.is_null() {
         SetForegroundWindow(app.settings_hwnd);
         return;
     }
-    let instance = GetModuleHandleW(null());
-    let class = wide(SETTINGS_CLASS);
-    let title = wide("AgentAim Settings");
-    let hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        class.as_ptr(),
-        title.as_ptr(),
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        430,
-        350,
-        app.hwnd,
-        null_mut(),
-        instance,
-        null_mut(),
-    );
+    app.draft_avatar = app.saved_avatar.clone();
+    let hwnd = create_panel(SETTINGS_CLASS, "AgentAim Settings", 480, 464);
     if !hwnd.is_null() {
-        app.settings_hwnd = hwnd;
+        if let Some(app) = APP.as_mut() {
+            app.settings_hwnd = hwnd;
+        }
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
@@ -864,6 +1139,7 @@ unsafe extern "system" fn settings_proc(
         WM_CREATE => {
             create_settings_controls(hwnd);
             populate_settings_controls(hwnd);
+            refresh_preview(hwnd);
             0
         }
         WM_COMMAND => {
@@ -871,15 +1147,42 @@ unsafe extern "system" fn settings_proc(
             let notification = ((wparam >> 16) & 0xffff) as u32;
             if control_id == ID_PROFILE as usize && notification == CBN_SELCHANGE {
                 convert_profile_in_settings(hwnd);
+                update_conversion(hwnd);
+                return 0;
+            }
+            if notification == EN_CHANGE && [ID_SENSITIVITY, ID_DPI].contains(&(control_id as i32))
+            {
+                update_conversion(hwnd);
                 return 0;
             }
             match control_id {
+                ID_IMPORT => match Avatar::choose(hwnd) {
+                    Ok(Some(avatar)) => {
+                        if let Some(app) = APP.as_mut() {
+                            app.draft_avatar = Some(avatar);
+                        }
+                        refresh_preview(hwnd);
+                    }
+                    Ok(None) => {}
+                    Err(error) => settings_error(hwnd, &error),
+                },
+                ID_RESTORE => {
+                    if let Some(app) = APP.as_mut() {
+                        app.draft_avatar = None;
+                    }
+                    refresh_preview(hwnd);
+                }
+                id if [ID_DOT, ID_COOL, ID_SOLID].contains(&(id as i32)) => refresh_preview(hwnd),
                 ID_SAVE => save_settings_controls(hwnd),
                 ID_CANCEL => {
                     DestroyWindow(hwnd);
                 }
                 _ => {}
             }
+            0
+        }
+        WM_PAINT => {
+            paint_preview(hwnd);
             0
         }
         WM_CLOSE => {
@@ -889,6 +1192,7 @@ unsafe extern "system" fn settings_proc(
         WM_DESTROY => {
             if let Some(app) = APP.as_mut() {
                 app.settings_hwnd = null_mut();
+                app.draft_avatar = None;
             }
             0
         }
@@ -897,10 +1201,7 @@ unsafe extern "system" fn settings_proc(
 }
 
 unsafe fn convert_profile_in_settings(hwnd: HWND) {
-    let Some(app) = APP.as_ref() else { return };
-    let Ok(value) = get_control_text(hwnd, ID_SENSITIVITY).parse::<f64>() else {
-        return;
-    };
+    let value = get_control_text(hwnd, ID_SENSITIVITY).parse::<f64>();
     let selected = SendDlgItemMessageW(hwnd, ID_PROFILE, CB_GETCURSEL, 0, 0);
     let new_profile = if selected == 1 {
         GameProfile::CounterStrike2
@@ -915,10 +1216,15 @@ unsafe fn convert_profile_in_settings(hwnd: HWND) {
     if new_profile == old_profile {
         return;
     }
-    let current = Sensitivity::new(old_profile, value, app.settings.dpi)
-        .unwrap_or_else(|| app.settings.sensitivity());
-    let converted = current.converted(new_profile);
-    set_control_text(hwnd, ID_SENSITIVITY, &format!("{:.9}", converted.value));
+    if let Some(current) = value
+        .ok()
+        .and_then(|v| Sensitivity::new(old_profile, v, None))
+    {
+        let equivalent = current.degrees_per_count() / new_profile.yaw_degrees_per_count();
+        if equivalent.is_finite() && equivalent > 0.0 {
+            set_control_text(hwnd, ID_SENSITIVITY, &format!("{equivalent:.9}"));
+        }
+    }
     SetWindowLongPtrW(
         hwnd,
         GWLP_USERDATA,
@@ -930,99 +1236,166 @@ unsafe fn convert_profile_in_settings(hwnd: HWND) {
     );
 }
 
+const PREVIEW: RECT = RECT {
+    left: 270,
+    top: 264,
+    right: 456,
+    bottom: 354,
+};
+
+unsafe fn checked(hwnd: HWND, id: i32) -> bool {
+    SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+}
+
+unsafe fn refresh_preview(hwnd: HWND) {
+    let has_avatar = APP.as_ref().is_some_and(|app| app.draft_avatar.is_some());
+    EnableWindow(GetDlgItem(hwnd, ID_COOL), (!has_avatar) as i32);
+    EnableWindow(GetDlgItem(hwnd, ID_RESTORE as i32), has_avatar as i32);
+    InvalidateRect(hwnd, &PREVIEW, 0);
+}
+
+unsafe fn paint_preview(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    let surface = if checked(hwnd, ID_SOLID) {
+        rgb(26, 32, 41)
+    } else {
+        rgb(205, 218, 228)
+    };
+    SetDCBrushColor(dc, surface);
+    FillRect(dc, &PREVIEW, GetStockObject(DC_BRUSH));
+    let avatar = APP.as_ref().and_then(|app| app.draft_avatar.as_ref());
+    paint_target(dc, 324, 309, 32, checked(hwnd, ID_COOL), avatar);
+    paint_sight(dc, 404, 309, checked(hwnd, ID_DOT));
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    EndPaint(hwnd, &ps);
+}
+
 unsafe fn create_settings_controls(hwnd: HWND) {
-    label(hwnd, "Game", 24, 26, 120, 24);
+    let base = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    for (i, (title, id)) in [
+        ("Game", ID_PROFILE),
+        ("Display", ID_DISPLAY),
+        ("In-game sensitivity", ID_SENSITIVITY),
+        ("Mouse DPI (optional)", ID_DPI),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 18 + i as i32 * 39;
+        label(hwnd, title, 24, y + 4, 178, 24);
+        if i < 2 {
+            control(
+                hwnd,
+                "COMBOBOX",
+                "",
+                base | CBS_DROPDOWNLIST as u32,
+                206,
+                y,
+                250,
+                160,
+                id,
+            );
+        } else {
+            control(
+                hwnd,
+                "EDIT",
+                "",
+                base | WS_BORDER | ES_AUTOHSCROLL as u32,
+                206,
+                y,
+                250,
+                26,
+                id,
+            );
+        }
+    }
     control(
         hwnd,
-        "COMBOBOX",
+        "STATIC",
         "",
-        CBS_DROPDOWNLIST as u32 | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        155,
-        22,
-        235,
-        160,
-        ID_PROFILE,
-    );
-    label(hwnd, "Display", 24, 70, 120, 24);
-    control(
-        hwnd,
-        "COMBOBOX",
-        "",
-        CBS_DROPDOWNLIST as u32 | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        155,
-        66,
-        235,
-        160,
-        ID_DISPLAY,
-    );
-    label(hwnd, "In-game sensitivity", 24, 114, 130, 24);
-    control(
-        hwnd,
-        "EDIT",
-        "",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        155,
-        110,
-        235,
-        26,
-        ID_SENSITIVITY,
-    );
-    label(hwnd, "Mouse DPI (optional)", 24, 158, 130, 24);
-    control(
-        hwnd,
-        "EDIT",
-        "",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        155,
-        154,
-        235,
-        26,
-        ID_DPI,
-    );
-    control(
-        hwnd,
-        "BUTTON",
-        "Start when an agent works",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        WS_CHILD | WS_VISIBLE,
         24,
-        198,
-        300,
-        28,
-        ID_AUTO_CHECK,
-    );
-    control(
-        hwnd,
-        "BUTTON",
-        "Launch at sign-in",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        171,
+        432,
         24,
-        232,
-        300,
-        28,
-        ID_LOGIN_CHECK,
+        ID_CONVERSION,
     );
-    control(
-        hwnd,
-        "BUTTON",
-        "Save",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        210,
-        280,
-        85,
-        30,
-        ID_SAVE as i32,
-    );
-    control(
-        hwnd,
-        "BUTTON",
-        "Cancel",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        305,
-        280,
-        85,
-        30,
-        ID_CANCEL as i32,
-    );
+    for (i, (title, id)) in [
+        ("Start when an agent works", ID_AUTO_CHECK),
+        ("Launch at sign-in", ID_LOGIN_CHECK),
+        ("Dot sight", ID_DOT),
+        ("Cyan targets", ID_COOL),
+        ("Dark background", ID_SOLID),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        control(
+            hwnd,
+            "BUTTON",
+            title,
+            base | BS_AUTOCHECKBOX as u32,
+            24,
+            201 + i as i32 * 31,
+            232,
+            26,
+            id,
+        );
+    }
+    for (id, title, x, y, w) in [
+        (ID_IMPORT, "Import image…", 24, 366, 154),
+        (ID_RESTORE, "Restore default", 190, 366, 154),
+        (ID_SAVE, "Save", 262, 416, 90),
+        (ID_CANCEL, "Cancel", 366, 416, 90),
+    ] {
+        let style = if id == ID_SAVE {
+            BS_DEFPUSHBUTTON
+        } else {
+            BS_PUSHBUTTON
+        };
+        control(
+            hwnd,
+            "BUTTON",
+            title,
+            base | style as u32,
+            x,
+            y,
+            w,
+            30,
+            id as i32,
+        );
+    }
+}
+
+unsafe fn update_conversion(hwnd: HWND) {
+    let cs2 = SendDlgItemMessageW(hwnd, ID_PROFILE, CB_GETCURSEL, 0, 0) == 1;
+    EnableWindow(GetDlgItem(hwnd, ID_DISPLAY), cs2 as i32);
+    let (profile, other, name) = if cs2 {
+        (
+            GameProfile::CounterStrike2,
+            GameProfile::Valorant,
+            "VALORANT",
+        )
+    } else {
+        (GameProfile::Valorant, GameProfile::CounterStrike2, "CS2")
+    };
+    let value = get_control_text(hwnd, ID_SENSITIVITY)
+        .parse()
+        .unwrap_or(0.0);
+    let dpi = get_control_text(hwnd, ID_DPI).parse().ok();
+    let mut line = String::new();
+    if let Some(current) = Sensitivity::new(profile, value, dpi) {
+        let equivalent = current.degrees_per_count() / other.yaw_degrees_per_count();
+        line = format!("Equivalent {name}   {equivalent:.9}");
+        if let Some(distance) = current.centimeters_per_360() {
+            line.push_str(&format!("    ·    {distance:.1} cm/360"));
+        }
+    }
+    set_control_text(hwnd, ID_CONVERSION, &line);
 }
 
 unsafe fn populate_settings_controls(hwnd: HWND) {
@@ -1063,28 +1436,22 @@ unsafe fn populate_settings_controls(hwnd: HWND) {
             .map(|value| format!("{value:.0}"))
             .unwrap_or_default(),
     );
-    SendDlgItemMessageW(
-        hwnd,
-        ID_AUTO_CHECK,
-        BM_SETCHECK,
-        if app.settings.auto_start_on_agent_work {
-            BST_CHECKED as usize
-        } else {
-            BST_UNCHECKED as usize
-        },
-        0,
-    );
-    SendDlgItemMessageW(
-        hwnd,
-        ID_LOGIN_CHECK,
-        BM_SETCHECK,
-        if app.settings.launch_at_login {
-            BST_CHECKED as usize
-        } else {
-            BST_UNCHECKED as usize
-        },
-        0,
-    );
+    for (id, enabled) in [
+        (ID_AUTO_CHECK, app.settings.auto_start_on_agent_work),
+        (ID_LOGIN_CHECK, app.settings.launch_at_login),
+        (ID_DOT, app.settings.dot),
+        (ID_COOL, app.settings.cool),
+        (ID_SOLID, app.settings.solid),
+    ] {
+        SendDlgItemMessageW(
+            hwnd,
+            id,
+            BM_SETCHECK,
+            if enabled { BST_CHECKED } else { BST_UNCHECKED } as usize,
+            0,
+        );
+    }
+    update_conversion(hwnd);
 }
 
 unsafe fn save_settings_controls(hwnd: HWND) {
@@ -1111,26 +1478,32 @@ unsafe fn save_settings_controls(hwnd: HWND) {
         return;
     }
     let Some(app) = APP.as_mut() else { return };
-    app.settings.profile = if SendDlgItemMessageW(hwnd, ID_PROFILE, CB_GETCURSEL, 0, 0) == 1 {
-        "cs2"
-    } else {
-        "valorant"
-    }
-    .to_owned();
-    app.settings.display_mode = if SendDlgItemMessageW(hwnd, ID_DISPLAY, CB_GETCURSEL, 0, 0) == 1 {
-        "4:3"
-    } else {
-        "16:9"
-    }
-    .to_owned();
-    app.settings.sensitivity = sensitivity;
-    app.settings.dpi = dpi;
-    app.settings.auto_start_on_agent_work =
-        SendDlgItemMessageW(hwnd, ID_AUTO_CHECK, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-    app.settings.launch_at_login =
-        SendDlgItemMessageW(hwnd, ID_LOGIN_CHECK, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-    match app.settings.save() {
+    let settings = Settings {
+        profile: if SendDlgItemMessageW(hwnd, ID_PROFILE, CB_GETCURSEL, 0, 0) == 1 {
+            "cs2"
+        } else {
+            "valorant"
+        }
+        .to_owned(),
+        display_mode: if SendDlgItemMessageW(hwnd, ID_DISPLAY, CB_GETCURSEL, 0, 0) == 1 {
+            "4:3"
+        } else {
+            "16:9"
+        }
+        .to_owned(),
+        sensitivity,
+        dpi,
+        auto_start_on_agent_work: checked(hwnd, ID_AUTO_CHECK),
+        launch_at_login: checked(hwnd, ID_LOGIN_CHECK),
+        dot: checked(hwnd, ID_DOT),
+        cool: checked(hwnd, ID_COOL),
+        solid: checked(hwnd, ID_SOLID),
+        avatar: app.draft_avatar.as_ref().map(Avatar::encode),
+    };
+    match settings.save() {
         Ok(()) => {
+            app.settings = settings;
+            app.saved_avatar = app.draft_avatar.take();
             DestroyWindow(hwnd);
         }
         Err(error) => settings_error(hwnd, &format!("Could not save settings: {error}")),
@@ -1165,7 +1538,7 @@ unsafe fn control(
 ) -> HWND {
     let class = wide(class);
     let text = wide(text);
-    CreateWindowExW(
+    let child = CreateWindowExW(
         0,
         class.as_ptr(),
         text.as_ptr(),
@@ -1178,7 +1551,16 @@ unsafe fn control(
         id as usize as _,
         GetModuleHandleW(null()),
         null_mut(),
-    )
+    );
+    if !child.is_null() {
+        SendMessageW(
+            child,
+            WM_SETFONT,
+            GetStockObject(windows_sys::Win32::Graphics::Gdi::DEFAULT_GUI_FONT) as usize,
+            0,
+        );
+    }
+    child
 }
 
 unsafe fn combo_add(hwnd: HWND, id: i32, value: &str) {
@@ -1236,7 +1618,11 @@ unsafe fn register_raw_input(hwnd: HWND) -> Result<(), String> {
     let device = RAWINPUTDEVICE {
         usUsagePage: 0x01,
         usUsage: 0x02,
-        dwFlags: RIDEV_INPUTSINK | RIDEV_NOLEGACY,
+        dwFlags: if hwnd.is_null() {
+            RIDEV_REMOVE
+        } else {
+            RIDEV_INPUTSINK | RIDEV_NOLEGACY
+        },
         hwndTarget: hwnd,
     };
     if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
@@ -1292,7 +1678,7 @@ fn seed() -> u64 {
         .unwrap_or(0x4141_494D)
 }
 
-fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
+const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     red as u32 | ((green as u32) << 8) | ((blue as u32) << 16)
 }
 
@@ -1304,4 +1690,59 @@ fn copy_wide<const N: usize>(destination: &mut [u16; N], value: &str) {
     let value = wide(value);
     let count = value.len().min(N);
     destination[..count].copy_from_slice(&value[..count]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_keep_sensitivity_and_default_to_circular_targets() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"profile":"cs2","sensitivity":1.25,"display_mode":"4:3","dpi":800}"#,
+        )
+        .unwrap();
+        assert!(settings.is_valid());
+        assert_eq!(settings.sensitivity().value, 1.25);
+        assert_eq!(settings.display_mode(), DisplayMode::Stretched4x3);
+        assert!(!settings.dot && !settings.cool && !settings.solid);
+        assert!(settings.avatar.is_none());
+        assert!(!settings.launch_at_login && !settings.auto_start_on_agent_work);
+    }
+
+    // Instantiate the actual controls without capturing input or touching user settings.
+    #[test]
+    fn settings_panel_converts_both_ways_and_cancel_discards_target_changes() {
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            register_class(instance, SETTINGS_CLASS, Some(settings_proc)).unwrap();
+            let image = format!("bgra-v1:{}", "112233ff".repeat(256 * 256));
+            let settings = Settings {
+                avatar: Some(image),
+                dpi: Some(800.0),
+                ..Default::default()
+            };
+            APP = Some(AppState::new(null_mut(), settings));
+            APP.as_mut().unwrap().draft_avatar = APP.as_ref().unwrap().saved_avatar.clone();
+            let panel = create_panel(SETTINGS_CLASS, "Settings test", 480, 464);
+            assert!(!panel.is_null());
+            assert!(APP.as_ref().unwrap().draft_avatar.is_some());
+            for (index, value) in [(1, "1.040454545"), (0, "0.327000000")] {
+                SendDlgItemMessageW(panel, ID_PROFILE, CB_SETCURSEL, index, 0);
+                SendMessageW(
+                    panel,
+                    WM_COMMAND,
+                    ID_PROFILE as usize | ((CBN_SELCHANGE as usize) << 16),
+                    0,
+                );
+                assert_eq!(get_control_text(panel, ID_SENSITIVITY), value);
+                assert!(get_control_text(panel, ID_CONVERSION).contains("49.9 cm/360"));
+            }
+            SendMessageW(panel, WM_COMMAND, ID_RESTORE, 0);
+            assert!(APP.as_ref().unwrap().draft_avatar.is_none());
+            SendMessageW(panel, WM_COMMAND, ID_CANCEL, 0);
+            assert!(APP.as_ref().unwrap().saved_avatar.is_some());
+            APP = None;
+        }
+    }
 }

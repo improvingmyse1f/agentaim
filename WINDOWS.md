@@ -27,6 +27,18 @@ irm https://raw.githubusercontent.com/improvingmyse1f/agentaim/main/scripts/inst
 - 紧急退出：任务管理器结束 `AgentAim.exe`，或在 PowerShell 执行
   `Stop-Process -Name AgentAim -Force`。进程退出后 Windows 会自动解除光标裁剪。
 
+## 当前源码版
+
+- **Start training** 练三靶切换。托盘显示上局命中数、总枪数、命中率、最高连击和得分。
+- **Micro flicks** 在主屏固定准星，命中才换靶。托盘显示命中数、总枪数、首枪命中靶数和平均命中用时。
+- 托盘 **Training history…** 可回看最近 20 局，落点图显示最近 64 枪，**Replay** 按所选模式再练一局。空局不计入记录，退出应用后清空记录。
+- 托盘 **Settings…** 可预览准星、靶色和背景。**Import image…** 导入本地头像靶，**Restore default** 恢复圆靶。透明图像按 alpha ≥ 128 判定命中，不透明图像裁成圆形。处理后的图像保存在本地设置中，**Save** 后从下一局生效。
+- 局内按 `C` 切换十字或圆点，`T` 切换红靶或青靶（头像靶禁用），`B` 切换透明或深色背景，仅本局生效。命中显示薄荷色断环，脱靶显示琥珀色叉号。
+
+上述功能仍待 Windows 实机验证。
+
+圆环出现时如果光标已经在圈内，需先移出再移入。进入后可以完成 2 秒悬停，即使中途跨过 10 秒的等待期。只有训练期间注册 Raw Input。
+
 ## Agent 状态联动
 
 发布包内含 `AgentAimHook.exe` 和三份 `windows-*.json` 示例。把对应示例中的 hooks

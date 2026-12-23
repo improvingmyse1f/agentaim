@@ -19,18 +19,22 @@
 //! 再抽最多 `candidateAttempts` 组 (x, y)。少抽一个数，整局全错。
 
 pub mod geometry;
+pub mod micro_flick;
 pub mod rng;
 pub mod score;
 pub mod sensitivity;
 pub mod target_field;
+pub mod training_history;
 
 pub use geometry::{AimPoint, AimTarget, TargetSnapshot};
+pub use micro_flick::MicroFlick;
 pub use rng::SplitMix64;
 pub use score::ScoreBoard;
 pub use sensitivity::{
     AimAngles, DisplayMode, GameProfile, PerspectiveProjection, ProjectedPoint, Sensitivity,
 };
 pub use target_field::{TargetField, TargetFieldParameters};
+pub use training_history::{RoundStats, ShotOffset, TrainingHistory};
 
 /// `fixtures/gameplay-v1.json` 的版本号。
 ///

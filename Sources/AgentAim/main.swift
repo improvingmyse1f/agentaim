@@ -7,17 +7,7 @@ import ServiceManagement
 //
 // 实现路线：AppKit + Core Animation **图层**，没有渲染循环。
 //
-// 为什么不是 SpriteKit：实测（同一台机器，footprint = 活动监视器口径）
-//   · SpriteKit                待机 133MB → 对局 207MB
-//   · 视图反复重绘（drawRect）  待机  54MB → 满载 215MB   ← 比 SpriteKit 还差
-//   · Core Animation 图层      待机  55MB → 满载  55MB   ← 本实现，几乎不随负载变化
-//
-// 关键差别不在「用哪个框架」，而在**更新方式**：
-//   SpriteKit / drawRect 的每一帧都会重新光栅化全屏内容，产生新的后备存储；
-//   本实现里全屏背景只光栅化一次，之后准星和靶子只是**改 position**——
-//   渲染服务端负责合成，应用侧不再产生任何新的大块内存。
-//
-// 由于一切变化都是事件驱动的（鼠标移动 / 点击 / 倒计时），这里连渲染循环都不需要。
+// 训练窗口按需创建，透明模式仅合成小图层。鼠标输入驱动准星，时钟独立以 1 Hz 更新。
 
 private let targetCount = 3
 
@@ -46,7 +36,6 @@ private let idleAbandonSeconds: TimeInterval = max(1, Double(numericArgument("--
 // 换成圆环之后：零文字、零按钮、不要求点击（确认之前点击会落到用户的工作窗口上），
 // 而且它自己会走开。玩法写在 README / AGENTS.md 里，由帮忙安装的 agent 转述。
 private let dwellRingDiameter: CGFloat = 56
-private let dwellRingLineWidth: CGFloat = 4
 /// 圆环不能和透明窗口一样大：描边抗锯齿与阴影都会越过几何边界，贴着窗口画会被方形边缘裁掉。
 /// 80pt 画布让 56pt 圆环四周各留 12pt，也给后续轻微缩放动效留出空间。
 private let dwellCanvasDiameter: CGFloat = 80
@@ -83,6 +72,7 @@ private func stringArgument(_ name: String) -> String? {
 // --sensitivity 保留为调试用的「屏幕点数倍率」；正常使用走 VALORANT / CS2 配置。
 private let targetScale: CGFloat = max(0.2, numericArgument("--target-scale") ?? 1)
 private let crosshairScale: CGFloat = max(0.4, numericArgument("--crosshair-scale") ?? 1)
+private let replayDwell = stringArgument("--probe-ui") != nil && CommandLine.arguments.contains("--probe-dwell")
 private let sensitivityArgument = numericArgument("--sensitivity")
 
 // 目标尺寸、出生范围、最小间距这些数字**不在这里** ——
@@ -98,10 +88,7 @@ private let sensitivityArgument = numericArgument("--sensitivity")
 // 也是 `fixtures/gameplay-v1.json` 那套向量成立的前提。
 private let targetSeedArgument = stringArgument("--target-seed").flatMap { UInt64($0) }
 
-// 命中光环的图层池。池子复用了就不再分配，同时支持极快连击时多个光环并存。
-private let hitRingCount = 6
-// 准星位图边长。现在只是一个点，尺寸跟着缩到最小可容纳范围（--crosshair-scale 调大时也不裁切）。
-private let crosshairImageSize: CGFloat = 32
+private let feedbackCount = 3
 
 private enum GameState {
     case ready
@@ -139,19 +126,7 @@ private extension AgentAggregate {
 
 // MARK: - 视觉常量
 
-private let backgroundColorTop = NSColor(calibratedRed: 0.02, green: 0.027, blue: 0.048, alpha: 1)
-private let backgroundColorBottom = NSColor(calibratedRed: 0.055, green: 0.075, blue: 0.12, alpha: 1)
-private let baseColor = NSColor(calibratedRed: 0.025, green: 0.032, blue: 0.055, alpha: 1)
-private let accentColor = NSColor(calibratedRed: 0.35, green: 1, blue: 0.83, alpha: 1)
-private let pillColor = NSColor(calibratedRed: 0.12, green: 0.78, blue: 0.72, alpha: 0.18)
-private let pillBorderColor = NSColor(calibratedRed: 0.42, green: 1, blue: 0.88, alpha: 0.72)
-private let workingColor = NSColor(calibratedRed: 0.43, green: 1, blue: 0.72, alpha: 0.7)
-
-// v5「甲」形态：整屏透明覆盖层，工作窗口透过它可见。
-//
-// 关掉全屏背景位图不只是视觉取舍 —— 那张 1470×956pt @2x 的渐变位图是启动期最大的一笔
-// 图层后备存储（约 22MB），透明形态下它既看不见又白占内存，所以是「不生成」而不是「设透明」。
-// 加 --opaque 可以退回旧的深色背景，用来做 A/B 对照。
+private let baseColor = RangeArtwork.ground
 private let transparentOverlay = !CommandLine.arguments.contains("--opaque")
 
 // 覆盖层层级：默认 `.screenSaver`，连菜单栏与通知一起盖住 —— 这是「上班时不被发现」的前提。
@@ -181,25 +156,7 @@ private enum DefaultsKey {
     static let probeSuite = "com.agentaim.probe"
 }
 
-private nonisolated(unsafe) let backgroundGradient: CGGradient = {
-    let colors = [backgroundColorTop.cgColor, backgroundColorBottom.cgColor] as CFArray
-    return CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
-}()
-
-private nonisolated(unsafe) let targetGradient: CGGradient = {
-    let colors = [
-        NSColor(calibratedRed: 0.58, green: 1, blue: 0.98, alpha: 1).cgColor,
-        NSColor(calibratedRed: 0.02, green: 0.48, blue: 0.82, alpha: 1).cgColor
-    ] as CFArray
-    return CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
-}()
-
-// MARK: - 图像工厂
-//
-// 这三张位图各只生成一次，之后反复复用。靶子位图固定 128×128，
-// 实际尺寸由图层 bounds 缩放得到，所以不同大小的靶子不需要重新光栅化。
-
-private func makeImage(pixelSize: CGSize, scale: CGFloat, draw: (CGContext) -> Void) -> CGImage? {
+func makeImage(pixelSize: CGSize, scale: CGFloat, draw: (CGContext) -> Void) -> CGImage? {
     let width = Int(pixelSize.width * scale)
     let height = Int(pixelSize.height * scale)
     guard width > 0, height > 0 else { return nil }
@@ -217,99 +174,11 @@ private func makeImage(pixelSize: CGSize, scale: CGFloat, draw: (CGContext) -> V
     return ctx.makeImage()
 }
 
-private func makeBackgroundImage(size: CGSize, scale: CGFloat) -> CGImage? {
-    makeImage(pixelSize: size, scale: scale) { ctx in
-        ctx.drawLinearGradient(
-            backgroundGradient,
-            start: .zero,
-            end: CGPoint(x: size.width, y: size.height),
-            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-        )
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.05).cgColor)
-        ctx.setLineWidth(1)
-        let spacing: CGFloat = 56
-        var x: CGFloat = 0
-        while x <= size.width {
-            ctx.move(to: CGPoint(x: x, y: 0))
-            ctx.addLine(to: CGPoint(x: x, y: size.height))
-            x += spacing
-        }
-        var y: CGFloat = 0
-        while y <= size.height {
-            ctx.move(to: CGPoint(x: 0, y: y))
-            ctx.addLine(to: CGPoint(x: size.width, y: y))
-            y += spacing
-        }
-        ctx.strokePath()
-    }
-}
-
-private func makeTargetImage(scale: CGFloat) -> CGImage? {
-    let side: CGFloat = 128
-    return makeImage(pixelSize: CGSize(width: side, height: side), scale: scale) { ctx in
-        // 描边线宽 3pt，把圆心线放在距边缘 1.5pt 处，圆的外沿正好贴合位图边界。
-        // 这样图层 bounds 就等于靶子的实际直径 —— 之前内缩 3pt 会让可见圆
-        // 比设定值小约 5%，尺寸怎么调都对不上手感。
-        let rect = CGRect(x: 1.5, y: 1.5, width: side - 3, height: side - 3)
-        ctx.addEllipse(in: rect)
-        ctx.clip()
-        // drawsBeforeStartLocation 不能省：起始半径 2pt 以内若不被填充，
-        // 高光中心会透出底层颜色，显示成一个黑洞。
-        ctx.drawRadialGradient(
-            targetGradient,
-            startCenter: CGPoint(x: rect.minX + rect.width * 0.369, y: rect.minY + rect.height * 0.664),
-            startRadius: 2,
-            endCenter: CGPoint(x: rect.midX, y: rect.midY),
-            endRadius: rect.width * 0.5,
-            options: [.drawsBeforeStartLocation]
-        )
-        ctx.resetClip()
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.82).cgColor)
-        ctx.setLineWidth(3)
-        ctx.strokeEllipse(in: rect)
-    }
-}
-
-// 命中光环：与靶子同尺寸的圆环，命中时在原地扩散淡出。
-// 相比整屏闪一下，局部反馈不会打断视野，也不会让屏幕整体一亮。
-private func makeRingImage(scale: CGFloat) -> CGImage? {
-    let side: CGFloat = 128
-    return makeImage(pixelSize: CGSize(width: side, height: side), scale: scale) { ctx in
-        let rect = CGRect(x: 3, y: 3, width: side - 6, height: side - 6)
-        ctx.setStrokeColor(accentColor.cgColor)
-        ctx.setLineWidth(6)
-        ctx.strokeEllipse(in: rect)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.9).cgColor)
-        ctx.setLineWidth(2.5)
-        ctx.strokeEllipse(in: rect)
-    }
-}
-
-// 准星：一个实心点。
-//
-// 去掉四段臂的原因：臂会压在靶子上干扰判读，而点小、位置唯一，
-// 「打没打中」只由点是否落在圆内决定，命中判定和视觉所见完全一致。
-// 深色衬底不是装饰 —— 靶子是亮青色渐变，纯白点在亮背景上会糊掉，
-// 一圈稍大的半透明黑正好把白点从亮底里拉出来。
-private func makeCrosshairImage(scale: CGFloat) -> CGImage? {
-    let size = crosshairImageSize
-    return makeImage(pixelSize: CGSize(width: size, height: size), scale: scale) { ctx in
-        ctx.translateBy(x: size / 2, y: size / 2)
-        let dotRadius: CGFloat = 3 * crosshairScale
-        let backing = dotRadius + 1.3
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.6).cgColor)
-        ctx.fillEllipse(in: CGRect(x: -backing, y: -backing, width: backing * 2, height: backing * 2))
-        ctx.setFillColor(NSColor.white.cgColor)
-        ctx.fillEllipse(in: CGRect(x: -dotRadius, y: -dotRadius, width: dotRadius * 2, height: dotRadius * 2))
-    }
-}
-
 // MARK: - 主视图
 
 @MainActor
 private final class AimView: NSView {
     private let root = CALayer()
-    private let backgroundLayer = CALayer()
     private let crosshairLayer = CALayer()
     private var targetLayers: [CALayer] = []
     /// 靶场：出生几何、命中判定、靶位状态全在 `AgentAimCore.TargetField` 里。
@@ -325,33 +194,29 @@ private final class AimView: NSView {
     /// 一局的随机源。开一局抽一个新种子，之后整局的随机性都由它决定 ——
     /// 同一个种子在两端能复现同一局，golden vector 才有意义。
     private var targetRNG = SplitMix64(seed: 0)
-    private var hitRingLayers: [CALayer] = []
-    private var hitRingCursor = 0
-    private var hitRingImage: CGImage?
-
-    private let scoreLayer = CATextLayer()
-    /// 时长**正计时**，而且很淡。
-    ///
-    /// 一局没有时限，它只是「已经过了多久」的背景信息，不该像原来那样抢注意力 ——
-    /// 旧版是 24pt 粗体白字居中，因为那时它是个约束（倒计时）。
+    private var textures: RangeTextures?
+    private var customTarget: CustomTarget?
+    private var feedback: [CALayer] = []
+    private var feedbackIndex = 0
+    private var drill: MicroFlick?
+    private var style = RangeStyle()
     private let elapsedLayer = CATextLayer()
-    private let streakLayer = CATextLayer()
-    private let workingLayer = CATextLayer()
-    /// 玩的时候**始终**显示出口提示。
-    ///
-    /// 覆盖层盖住了菜单栏，所以玩的时候唯一出口就是键盘 —— 不写出来，陌生用户
-    /// 不知道自己被困住了、也不知道按什么。
-    /// 三个等效出口都写上去不是啰嗦：这是唯一的逃生通道，冗余在这里是功能。
+    private let performanceLayer = CATextLayer()
     private let exitHintLayer = CATextLayer()
-
-    private static let hudExitText = "Esc / Q / 右键 退出"
 
     private var state: GameState = .ready
     fileprivate var isPlaying: Bool { state == .playing }
     fileprivate var onEndRequested: ((RoundEndReason) -> Void)?
     /// 计分与连击。公式在核心里，理由同靶场：数字对不上只会被玩家感觉到，
     /// 不会被编译器发现。
-    private var scoreboard = ScoreBoard()
+    private var stats = RoundStats()
+    private var scoreboard: ScoreBoard { stats.board }
+    private var projection: FPSPerspectiveProjection?
+    private var reduceMotion = false
+    fileprivate var result: RoundResult {
+        RoundResult(stats: stats, elapsed: CACurrentMediaTime() - startedAt, sensitivity: roundSensitivity,
+                    targetPNG: customTarget?.pngData)
+    }
     private var startedAt: CFTimeInterval = 0
     /// 最后一次「有动作」的时刻（开枪，或者移动鼠标）。久未操作兜底靠它判断。
     private var lastActivityAt: CFTimeInterval = 0
@@ -365,16 +230,12 @@ private final class AimView: NSView {
     private var lastMouseCounts = FPSMouseCounts(x: 0, y: 0)
     private var lastMouseInputSource = "none"
     private var crosshair = CGPoint.zero
-    private var crosshairNode: CALayer?
     private var cursorHidden = false
     private var restoringInputOwnership = false
     private var focusRepairPending = false
     private var inputGeneration: UInt64 = 0
     private var isTerminating = false
-    private var agentAggregate = AgentAggregate(phase: .idle, sessionCount: 0)
     private let aimInset: CGFloat = 18
-    private var targetImage: CGImage?
-    private var crosshairImage: CGImage?
 
     // 覆盖层浮在最前，但应用不一定是 key 窗口（刚从工作应用切过来时就不是）。
     // 非 key 窗口的第一下点击默认只用于「激活窗口」，事件本身会被丢掉 ——
@@ -389,149 +250,118 @@ private final class AimView: NSView {
         super.viewDidMoveToWindow()
         guard let window else { return }
         wantsLayer = true
-        guard let host = layer else { return }
+        guard let host = layer, targetLayers.isEmpty else { return }
         let scale = window.backingScaleFactor
 
         host.addSublayer(root)
         root.frame = bounds
         root.masksToBounds = true
-        root.backgroundColor = transparentOverlay ? nil : baseColor.cgColor
-
-        backgroundLayer.contentsGravity = .resize
-        backgroundLayer.zPosition = 0
-        root.addSublayer(backgroundLayer)
-
         let targets = CALayer()
         targets.zPosition = 10
         root.addSublayer(targets)
-        targetImage = makeTargetImage(scale: scale)
         for _ in 0..<targetCount {
             let layer = CALayer()
-            layer.contents = targetImage
+            layer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull()]
             layer.contentsGravity = .resize
             layer.contentsScale = scale
             layer.isHidden = true
             targets.addSublayer(layer)
             targetLayers.append(layer)
         }
-        targetHost = targets
 
-        crosshairImage = makeCrosshairImage(scale: scale)
-        crosshairLayer.contents = crosshairImage
+        crosshairLayer.actions = ["position": NSNull(), "hidden": NSNull()]
         crosshairLayer.contentsGravity = .resize
         crosshairLayer.contentsScale = scale
-        crosshairLayer.bounds = CGRect(x: 0, y: 0, width: crosshairImageSize, height: crosshairImageSize)
+        crosshairLayer.bounds = CGRect(x: 0, y: 0, width: RangeArtwork.sightSide, height: RangeArtwork.sightSide)
         crosshairLayer.zPosition = 20
         crosshairLayer.isHidden = true
         root.addSublayer(crosshairLayer)
 
-        // 命中反馈：不做全屏闪光，那会让整块屏幕一亮、打断视野；
-        // 改为在被击中的位置扩散一圈光环，动画由渲染服务端执行。
-        hitRingImage = makeRingImage(scale: scale)
-        for _ in 0..<hitRingCount {
-            let ring = CALayer()
-            ring.contents = hitRingImage
-            ring.contentsGravity = .resize
-            ring.contentsScale = scale
-            ring.opacity = 0
-            ring.zPosition = 22
-            root.addSublayer(ring)
-            hitRingLayers.append(ring)
+        for _ in 0..<feedbackCount {
+            let marker = CALayer()
+            let side = RangeArtwork.markerSide
+            marker.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            marker.zPosition = 15
+            marker.opacity = 0
+            root.addSublayer(marker)
+            feedback.append(marker)
         }
-
+        reloadTextures(scale: scale)
         configureTextLayers(scale: scale)
 
         window.acceptsMouseMovedEvents = true
         window.makeFirstResponder(self)
 
-        rebuildBackground()
         crosshair = CGPoint(x: bounds.midX, y: bounds.midY)
         hideHUD()
     }
 
-    private var targetHost = CALayer()
-
     private func configureTextLayers(scale: CGFloat) {
-        let specs: [(CATextLayer, CGFloat, NSFont.Weight, NSColor, CATextLayerAlignmentMode, CGFloat)] = [
-            (scoreLayer, 18, .semibold, .white, .left, 320),
-            // 时长：12pt、三成白。它的职责是「看得见但不打扰」，所以既不加粗也不居中。
-            (elapsedLayer, 12, .medium, NSColor.white.withAlphaComponent(0.3), .left, 200),
-            (streakLayer, 18, .semibold, .white, .right, 320),
-            (workingLayer, 13, .medium, workingColor, .center, 240),
-            (exitHintLayer, 13, .medium, NSColor.white.withAlphaComponent(0.62), .right, 240)
-        ]
-        for (textLayer, size, weight, color, alignment, width) in specs {
-            // font 传字体名（而不是 NSFont 对象）时 CATextLayer 才会采用 fontSize。
-            textLayer.font = NSFont.systemFont(ofSize: size, weight: weight).fontName as CFTypeRef
-            textLayer.fontSize = size
-            textLayer.foregroundColor = color.cgColor
-            textLayer.alignmentMode = alignment
-            textLayer.isWrapped = false
-            textLayer.truncationMode = .none
-            textLayer.contentsScale = scale
-            applyReadableBackdrop(to: textLayer)
-            textLayer.bounds = CGRect(x: 0, y: 0, width: width, height: size * 1.5)
-            textLayer.zPosition = 40
-            root.addSublayer(textLayer)
+        for (text, width) in [(elapsedLayer, 64.0), (performanceLayer, 126.0), (exitHintLayer, 76.0)] {
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            text.font = font as CTFont
+            text.fontSize = font.pointSize
+            text.foregroundColor = NSColor.white.cgColor
+            text.backgroundColor = RangeArtwork.ink.withAlphaComponent(0.78).cgColor
+            text.cornerRadius = 6
+            text.alignmentMode = .center
+            text.contentsScale = scale
+            text.bounds = CGRect(x: 0, y: 0, width: width, height: 18)
+            text.zPosition = 40
+            root.addSublayer(text)
         }
-        workingLayer.string = agentAggregate.hudText
-        exitHintLayer.string = Self.hudExitText
+        elapsedLayer.opacity = 0.72
+        exitHintLayer.string = "Esc 退出"
     }
-
-    // MARK: 布局
 
     override func layout() {
         super.layout()
         root.frame = bounds
-        rebuildBackground()
         layoutLayers()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        let scale = window?.backingScaleFactor ?? 2
-        targetImage = makeTargetImage(scale: scale)
-        crosshairImage = makeCrosshairImage(scale: scale)
-        hitRingImage = makeRingImage(scale: scale)
-        for layer in targetLayers {
-            layer.contents = targetImage
-            layer.contentsScale = scale
-        }
-        for ring in hitRingLayers {
-            ring.contents = hitRingImage
-            ring.contentsScale = scale
-        }
-        crosshairLayer.contents = crosshairImage
-        crosshairLayer.contentsScale = scale
-        rebuildBackground()
+        guard let window else { return }
+        reloadTextures(scale: window.backingScaleFactor)
     }
 
-    private func rebuildBackground() {
-        // 透明形态下不生成背景位图。这一句就是「省下 22MB」的地方：
-        // 位图只在启动和窗口尺寸变化时生成，省掉之后整局都不会再有全屏后备存储。
-        guard !transparentOverlay else { return }
-        let scale = window?.backingScaleFactor ?? 2
+    private func reloadTextures(scale: CGFloat) {
+        guard !targetLayers.isEmpty, textures?.scale != scale else { return }
+        textures = RangeTextures(scale: scale, sightScale: crosshairScale)
+        for item in targetLayers + feedback + [crosshairLayer, elapsedLayer, performanceLayer, exitHintLayer] {
+            item.contentsScale = scale
+        }
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        guard let textures else { return }
         withoutImplicitAnimations {
-            backgroundLayer.frame = bounds
-            backgroundLayer.contents = makeBackgroundImage(size: bounds.size, scale: scale)
+            root.backgroundColor = style.solid ? baseColor.cgColor : nil
+            let targetImage = customTarget?.image ?? (style.cool ? textures.cool : textures.warm)
+            for item in targetLayers { item.contents = targetImage }
+            crosshairLayer.contents = style.dot ? textures.dot : textures.cross
         }
     }
 
     private func layoutLayers() {
         let width = bounds.width
-        let height = bounds.height
         syncFieldGeometry()
-        if state == .playing, sensitivityArgument == nil {
-            updateCrosshairFromAimAngles()
+        projection = FPSPerspectiveProjection(
+            horizontalFieldOfView: roundSensitivity.profile.horizontalFieldOfView(displayMode: roundDisplayMode),
+            viewportWidth: Double(bounds.width),
+            viewportHeight: Double(bounds.height),
+            inset: Double(aimInset)
+        )
+        if state == .playing {
+            if drill != nil { moveDrill(by: FPSAimAngles()) }
+            else if sensitivityArgument == nil { updateCrosshairFromAimAngles() }
         }
         withoutImplicitAnimations {
-            scoreLayer.position = CGPoint(x: 36 + scoreLayer.bounds.width / 2, y: height - 52)
-            streakLayer.position = CGPoint(x: width - 36 - streakLayer.bounds.width / 2, y: height - 52)
-            // 底部一行三格：[时长 · 淡] [Agent 状态] [出口提示 · 常显]。
-            // HUD 只占四个角，屏幕中央除了准星和靶子什么都没有。
-            elapsedLayer.position = CGPoint(x: 36 + elapsedLayer.bounds.width / 2, y: 28)
-            workingLayer.position = CGPoint(x: width / 2, y: 28)
-            exitHintLayer.position = CGPoint(x: width - 36 - exitHintLayer.bounds.width / 2, y: 28)
+            elapsedLayer.position = CGPoint(x: 56, y: 28)
+            performanceLayer.position = CGPoint(x: 157, y: 28)
+            exitHintLayer.position = CGPoint(x: width - 62, y: 28)
             clampCrosshair()
             crosshairLayer.position = crosshair
         }
@@ -550,7 +380,16 @@ private final class AimView: NSView {
     override func keyDown(with event: NSEvent) {
         if Self.exitKeyCodes.contains(event.keyCode) {
             onEndRequested?(.escape)
+            return
         }
+        guard isPlaying, !event.isARepeat, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "c": style.dot.toggle()
+        case "t" where customTarget == nil: style.cool.toggle()
+        case "b": style.solid.toggle()
+        default: return
+        }
+        applyAppearance()
     }
 
     /// 右键 = 紧急退出。不做「右键开火」之类的映射，避免和这条逃生通道抢语义。
@@ -560,12 +399,17 @@ private final class AimView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard state == .playing else { return }
-        // 世界静止，只有准星在屏幕空间上移动。输入链与 FPS 一致：未加速鼠标计数先变成
+        // 共用输入链，未加速鼠标计数先变成
         // 游戏原生转角，再通过该游戏的 FOV 投影到透明二维靶场。
         // 指针被锁住（永不撞到屏幕边缘、位移不会断流），准星位置由位移累加得出，
         // 因此撞到边界后反向移动会立刻脱离，不存在死区。
-        lastActivityAt = CACurrentMediaTime()
         let delta = mouseDelta(from: event)
+        guard delta != .zero else { return }
+        lastActivityAt = CACurrentMediaTime()
+        if drill != nil {
+            moveDrill(by: roundSensitivity.angleDelta(horizontalCounts: delta.x, verticalCounts: -delta.y))
+            return
+        }
         if let sensitivityArgument {
             // 调试后门保留旧语义：直接指定「屏幕点 / 鼠标计数」。正常使用不走这里。
             crosshair.x += delta.x * sensitivityArgument
@@ -580,9 +424,7 @@ private final class AimView: NSView {
             aimAngles.pitchDegrees += angleDelta.pitchDegrees
             updateCrosshairFromAimAngles()
         }
-        withoutImplicitAnimations {
-            crosshairLayer.position = crosshair
-        }
+        crosshairLayer.position = crosshair
     }
 
     private func mouseDelta(from event: NSEvent) -> CGPoint {
@@ -627,31 +469,32 @@ private final class AimView: NSView {
     }
 
     private func updateCrosshairFromAimAngles() {
-        guard let projection = FPSPerspectiveProjection(
-            horizontalFieldOfView: roundSensitivity.profile.horizontalFieldOfView(displayMode: roundDisplayMode),
-            viewportWidth: Double(bounds.width),
-            viewportHeight: Double(bounds.height),
-            inset: Double(aimInset)
-        ) else {
+        guard let projection else {
             crosshair = CGPoint(x: bounds.midX, y: bounds.midY)
             aimAngles = FPSAimAngles()
             return
         }
 
-        aimAngles = projection.clamped(aimAngles)
-        let point = projection.point(for: aimAngles)
+        let (angles, point) = projection.project(aimAngles)
+        aimAngles = angles
         crosshair = CGPoint(x: point.x, y: point.y)
     }
 
     // MARK: 对局流程
 
-    fileprivate func beginRoundContent(sensitivity: FPSSensitivity, displayMode: FPSDisplayMode) {
+    fileprivate func beginRoundContent(sensitivity: FPSSensitivity, displayMode: FPSDisplayMode, mode: TrainingMode) {
         inputGeneration &+= 1
         isTerminating = false
         focusRepairPending = false
         restoringInputOwnership = false
         state = .playing
-        scoreboard.reset()
+        stats = RoundStats(mode: mode)
+        customTarget = CustomTarget.load()
+        field.targetMask = customTarget?.mask
+        style = RangeStyle.load()
+        if !transparentOverlay { style.solid = true }
+        applyAppearance()
+        reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         startedAt = CACurrentMediaTime()
         lastActivityAt = startedAt
         crosshair = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -664,14 +507,13 @@ private final class AimView: NSView {
         syncFieldGeometry()
         field.reset()
         targetRNG = SplitMix64(seed: targetSeedArgument ?? UInt64.random(in: .min ... .max))
-        for index in 0..<targetCount {
-            spawnTarget(at: index)
-            targetLayers[index].isHidden = false
+        drill = mode == .micro ? MicroFlick(using: &targetRNG) : nil
+        if drill == nil {
+            for index in 0..<targetCount { spawnTarget(at: index) }
         }
-        crosshairLayer.isHidden = false
-        crosshairNode = crosshairLayer
-        showHUD()
         layoutLayers()
+        crosshairLayer.isHidden = false
+        showHUD()
 
         heartbeatTimer?.invalidate()
         let heartbeat = Timer(
@@ -697,9 +539,10 @@ private final class AimView: NSView {
         heartbeatTimer = nil
         setPointerCaptured(false, warpCursor: false)
         field.reset()
+        drill = nil
+        for marker in feedback { marker.removeAllAnimations() }
         for layer in targetLayers { layer.isHidden = true }
         crosshairLayer.isHidden = true
-        crosshairNode = nil
         hideHUD()
     }
 
@@ -719,97 +562,112 @@ private final class AimView: NSView {
         }
     }
 
+    fileprivate func probeShots() {
+        if let customTarget {
+            let count = targetLayers.filter { !$0.isHidden && ($0.contents as AnyObject?) === customTarget.image }.count
+            print("customTargetLayers=\(count) masked=\(field.targetMask != nil)")
+        }
+        for i in 0..<30 {
+            guard let target = field.target(at: i % targetCount) else { return }
+            let radius = target.radius * (i.isMultiple(of: 5) ? 1.16 : Double(i % 9 + 1) / 10)
+            crosshair = CGPoint(x: target.center.x + radius * cos(Double(i) * 2.4),
+                                y: target.center.y + radius * sin(Double(i) * 2.4))
+            fire()
+        }
+    }
+
+    fileprivate func probeMicro() {
+        guard let drill, let target = field.target(at: 0) else { return }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let unchanged = crosshair == center && crosshairLayer.position == center
+        fire()
+        let retained = field.target(at: 0) == target
+        moveDrill(by: drill.offset)
+        let aligned = field.target(at: 0)?.center == AimPoint(x: center.x, y: center.y)
+        fire()
+        if let next = self.drill {
+            moveDrill(by: next.offset)
+            fire()
+        }
+        print("microFixed=\(unchanged && crosshair == center && crosshairLayer.position == center) retained=\(retained) aligned=\(aligned)")
+        print("microFirst=\(stats.firstShotHits)/\(stats.attemptedTargets) hits=\(stats.board.hits)/\(stats.board.shots)")
+        print("geometryStable=\(targetLayers[0].bounds.width == field.target(at: 0)?.diameter && targetLayers[0].animationKeys()?.isEmpty != false)")
+        print("microVisible=\(targetLayers.filter { !$0.isHidden }.count) marker=\(feedback[0].animation(forKey: "shot") != nil)")
+        let initial = style
+        for (key, code) in [("c", 8), ("t", 17), ("b", 11)] {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: window?.windowNumber ?? 0, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: UInt16(code))
+            else { return }
+            keyDown(with: event)
+        }
+        let colorOK = customTarget == nil ? style.cool != initial.cool : style.cool == initial.cool
+        print("appearanceChanged=\(style.dot != initial.dot && colorOK && style.solid != initial.solid)")
+    }
+
     private func fire() {
         lastActivityAt = CACurrentMediaTime()
-        syncFieldGeometry()
-        let hitIndex = field.hitTest(at: AimPoint(x: Double(crosshair.x), y: Double(crosshair.y)))
-        scoreboard.registerShot(hit: hitIndex != nil)
-
-        guard let hitIndex, let hitTarget = field.target(at: hitIndex) else {
-            updateHUD()
-            return
+        let hit = stats.fire(at: AimPoint(x: crosshair.x, y: crosshair.y), in: field,
+                             elapsed: lastActivityAt - startedAt)
+        if let index = hit {
+            if drill != nil {
+                drill = MicroFlick(using: &targetRNG)
+                moveDrill(by: FPSAimAngles())
+            } else {
+                spawnTarget(at: index)
+            }
         }
-
-        // 命中点与直径必须在重新生成**之前**取走：紧接着的 spawn 会覆盖这个槽位。
-        spawnTarget(at: hitIndex)
-        pulseHitFeedback(
-            at: CGPoint(x: hitTarget.center.x, y: hitTarget.center.y),
-            diameter: CGFloat(hitTarget.diameter)
-        )
+        pulse(at: crosshair, hit: hit != nil)
         updateHUD()
     }
 
-    /// 把窗口尺寸与倍率交给靶场。
-    ///
-    /// 目标直径按屏宽取比例、出生范围按屏幕取比例，所以窗口尺寸一变就必须重新同步；
-    /// 分辨率变化不是每帧事件，这个赋值本身可以忽略不计。
     private func syncFieldGeometry() {
-        field.screenWidth = Double(bounds.width)
-        field.screenHeight = Double(bounds.height)
-        field.parameters.targetScale = Double(targetScale)
+        field.screenWidth = bounds.width
+        field.screenHeight = bounds.height
+        field.parameters.targetScale = targetScale
     }
 
-    // MARK: 目标
+    private func moveDrill(by delta: FPSAimAngles) {
+        guard let projection, let target = drill?.move(by: delta, camera: projection) else { return }
+        crosshair = CGPoint(x: bounds.midX, y: bounds.midY)
+        field.place(target, at: 0)
+        display(target, at: 0)
+    }
 
     private func spawnTarget(at index: Int) {
         let target = field.spawn(index: index, using: &targetRNG)
-        let diameter = CGFloat(target.diameter)
-        let position = CGPoint(x: target.center.x, y: target.center.y)
+        display(target, at: index)
+    }
+
+    private func display(_ target: AimTarget, at index: Int) {
         let layer = targetLayers[index]
-        withoutImplicitAnimations {
-            layer.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-            layer.position = position
-            layer.isHidden = false
+        if layer.bounds.width != target.diameter {
+            layer.bounds = CGRect(x: 0, y: 0, width: target.diameter, height: target.diameter)
         }
-        // 出生时的轻微缩放，由渲染服务端执行，应用侧无逐帧开销。
-        let animation = CABasicAnimation(keyPath: "transform.scale")
-        animation.fromValue = 1.18
-        animation.toValue = 1.0
-        animation.duration = 0.11
-        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer.add(animation, forKey: "spawn")
+        layer.position = CGPoint(x: target.center.x, y: target.center.y)
+        if layer.isHidden { layer.isHidden = false }
     }
 
-    /// 命中反馈：在命中位置扩散一圈光环。
-    /// 只改图层的位置、尺寸和 opacity，逐帧插值由 Core Animation 在渲染服务端完成，
-    /// 应用侧不产生任何绘制工作，也没有整屏重绘。
-    private func pulseHitFeedback(at point: CGPoint, diameter: CGFloat) {
-        let ring = hitRingLayers[hitRingCursor % hitRingLayers.count]
-        hitRingCursor += 1
-        ring.removeAllAnimations()
+    private func pulse(at point: CGPoint, hit: Bool) {
+        guard let textures else { return }
+        // The fixed sight reuses one slot so a correction replaces the preceding miss.
+        let marker = feedback[drill == nil ? feedbackIndex : 0]
+        feedbackIndex = (feedbackIndex + 1) % feedback.count
         withoutImplicitAnimations {
-            ring.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-            ring.position = point
-            ring.opacity = 0
+            marker.contents = hit ? textures.hit : textures.miss
+            marker.position = point
         }
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 0.9
-        scale.toValue = 1.95
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.95
+        fade.fromValue = 1
         fade.toValue = 0
-        let group = CAAnimationGroup()
-        group.animations = [scale, fade]
-        group.duration = 0.26
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        ring.add(group, forKey: "hit")
+        fade.duration = reduceMotion ? 0.08 : (hit ? 0.12 : 0.15)
+        marker.add(fade, forKey: "shot")
     }
-
-    // MARK: HUD / 弹层
 
     private func updateHUD() {
+        let rate = scoreboard.shots == 0 ? "—" : "\(Int((scoreboard.accuracy * 100).rounded()))%"
         withoutImplicitAnimations {
-            scoreLayer.string = "得分  \(scoreboard.score)"
-            streakLayer.string = "连击  \(scoreboard.streak)"
-            workingLayer.string = agentAggregate.hudText
-            exitHintLayer.string = Self.hudExitText
-        }
-    }
-
-    fileprivate func updateAgentAggregate(_ aggregate: AgentAggregate) {
-        agentAggregate = aggregate
-        withoutImplicitAnimations {
-            workingLayer.string = aggregate.hudText
+            performanceLayer.string = "\(scoreboard.hits)/\(scoreboard.shots)   \(rate)"
         }
     }
 
@@ -834,6 +692,7 @@ private final class AimView: NSView {
             "hits=\(scoreboard.hits)",
             "accuracy=\(String(format: "%.3f", scoreboard.accuracy))",
             "targetCount=\(field.snapshot.count)",
+            "customTarget=\(customTarget != nil)",
             "minSpacing=\(String(format: "%.2f", field.minSpacing))",
             "spawnExtent=\(fmt(field.spawnExtent.x)),\(fmt(field.spawnExtent.y))"
         ]
@@ -861,24 +720,19 @@ private final class AimView: NSView {
     private func showHUD() {
         updateHUD()
         withoutImplicitAnimations {
-            scoreLayer.isHidden = false
             elapsedLayer.isHidden = false
-            streakLayer.isHidden = false
-            workingLayer.isHidden = false
+            performanceLayer.isHidden = false
             exitHintLayer.isHidden = false
         }
     }
 
     private func hideHUD() {
         withoutImplicitAnimations {
-            scoreLayer.isHidden = true
             elapsedLayer.isHidden = true
-            streakLayer.isHidden = true
-            workingLayer.isHidden = true
+            performanceLayer.isHidden = true
             exitHintLayer.isHidden = true
         }
     }
-
 
     // 指针仍然锁定：这样鼠标永远不会撞到屏幕边缘（位移不会断流），
     // 准星也不用依赖系统光标的绝对位置，省掉跨屏漂移和归位补偿。
@@ -901,6 +755,13 @@ private final class AimView: NSView {
     /// 每次开局和每次点击都显式恢复这组状态，确保第一枪不会落到下层应用。
     fileprivate func restoreInputOwnershipIfPlaying() {
         guard state == .playing, !isTerminating, !restoringInputOwnership, let window else { return }
+        // 悬停回放只验证窗口和空闲收局。真实输入由单独的菜单回放验证。
+        if replayDwell {
+            window.orderFrontRegardless()
+            return
+        }
+        if cursorHidden, window.isKeyWindow, window.firstResponder === self,
+           NSApp.isActive, !window.ignoresMouseEvents { return }
         let generation = inputGeneration
         restoringInputOwnership = true
 
@@ -975,42 +836,34 @@ private func dumpAssets(to directory: String) {
         }
     }
 
-    let screenWidth = NSScreen.main?.frame.width ?? 1470
-    // 尺寸区间从靶场参数推出来，而不是在这里重抄一遍算式 —— 数字只有一份来源。
-    var previewField = TargetField(screenWidth: Double(screenWidth), screenHeight: 0, capacity: 0)
-    previewField.parameters.targetScale = Double(targetScale)
-    let small = CGFloat(previewField.diameter(forBaseRatio: previewField.parameters.baseDiameterRange.lowerBound))
-    let large = CGFloat(previewField.diameter(forBaseRatio: previewField.parameters.baseDiameterRange.upperBound))
-
-    write(makeCrosshairImage(scale: scale), as: "crosshair.png")
-    write(makeTargetImage(scale: scale), as: "target.png")
-    write(makeRingImage(scale: scale), as: "ring.png")
-
-    // 按真实比例合成的场景：两个极端尺寸的靶子并排，准星按真实大小压在大靶子上。
-    // 这张图用来判断「点相对靶子有多大」，以及视觉边界和命中判定是否一致。
-    let canvas = CGSize(width: 340, height: 200)
-    write(
-        makeImage(pixelSize: canvas, scale: scale) { ctx in
-            let midY = canvas.height / 2
-            if let target = makeTargetImage(scale: scale) {
-                ctx.draw(target, in: CGRect(x: 26, y: midY - small / 2, width: small, height: small))
-                ctx.draw(target, in: CGRect(x: 150, y: midY - large / 2, width: large, height: large))
+    let textures = RangeTextures(scale: scale, sightScale: crosshairScale)
+    write(textures.cross, as: "crosshair.png")
+    write(textures.warm, as: "target.png")
+    write(textures.hit, as: "ring.png")
+    write(textures.miss, as: "miss.png")
+    write(RangeArtwork.dwell(scale: scale), as: "dwell.png")
+    write(RangeArtwork.dwell(scale: scale, previewProgress: 0.68), as: "hover.png")
+    write(makeImage(pixelSize: CGSize(width: 540, height: 168), scale: scale) { ctx in
+        for row in 0...1 {
+            let y = CGFloat(row * 84)
+            ctx.setFillColor((row == 0 ? RangeArtwork.ground : NSColor(white: 0.95, alpha: 1)).cgColor)
+            ctx.fill(CGRect(x: 0, y: y, width: 540, height: 84))
+            func stamp(_ image: CGImage?, x: CGFloat, size: CGFloat) {
+                guard let image else { return }
+                ctx.draw(image, in: CGRect(x: x - size / 2, y: y + 42 - size / 2, width: size, height: size))
             }
-            if let crosshair = makeCrosshairImage(scale: scale) {
-                let side = crosshairImageSize
-                ctx.draw(
-                    crosshair,
-                    in: CGRect(x: 150 + large / 2 - side / 2, y: midY - side / 2, width: side, height: side)
-                )
-            }
-        },
-        as: "composite.png"
-    )
-
-    let fmt = { (value: CGFloat) in String(format: "%.1f", value) }
-    print("  屏幕宽 \(Int(screenWidth))pt")
-    print("  靶子直径 \(fmt(small))–\(fmt(large))pt（面积系数 \(previewField.parameters.areaFactor)，目标尺寸倍率 \(targetScale)）")
-    print("  准星点直径 \(fmt(6 * crosshairScale))pt")
+            stamp(RangeArtwork.dwell(scale: scale, previewProgress: row == 0 ? 0.68 : 0), x: 54, size: 80)
+            stamp(textures.warm, x: 150, size: 38)
+            stamp(textures.cool, x: 226, size: 36)
+            stamp(textures.dot, x: 226, size: 32)
+            stamp(textures.warm, x: 309, size: 16)
+            stamp(textures.cross, x: 309, size: 32)
+            stamp(textures.hit, x: 392, size: 36)
+            stamp(textures.cross, x: 392, size: 32)
+            stamp(textures.miss, x: 479, size: 36)
+            stamp(textures.cross, x: 479, size: 32)
+        }
+    }, as: "composite.png")
 }
 
 // MARK: - 窗口与入口
@@ -1030,18 +883,6 @@ private func withoutImplicitAnimations(_ body: () -> Void) {
     CATransaction.setDisableActions(true)
     body()
     CATransaction.commit()
-}
-
-/// 透明形态下任何小图层都会落在任意桌面内容上，白压白就等于消失。
-/// 加一层不带偏移的暗色贴边（阴影半径 3pt），什么背景下都读得出来。
-/// 只用在文字、小药丸、圆环这类小图层上，不会引入全屏后备存储。
-@MainActor
-private func applyReadableBackdrop(to layer: CALayer) {
-    guard transparentOverlay else { return }
-    layer.shadowColor = NSColor.black.cgColor
-    layer.shadowOpacity = 0.8
-    layer.shadowRadius = 3
-    layer.shadowOffset = .zero
 }
 
 // MARK: - 悬停确认圆环
@@ -1077,7 +918,7 @@ private final class DwellConfirm: NSObject {
 
     private let window: NSWindow
     private let hostLayer: CALayer
-    private let trackLayer = CAShapeLayer()
+    private let trackLayer = CALayer()
     private let progressLayer = CAShapeLayer()
     private var pollTimer: Timer?
     /// 「没人理它」的截止时刻。不用独立的超时定时器，就放在心跳里判：
@@ -1091,6 +932,16 @@ private final class DwellConfirm: NSObject {
     /// 这种情况下必须先移出再移入才算「进入」—— 否则一出现就被判成「用户已经停留满了」，
     /// 于是「鼠标放着没动，游戏却自己开了」。这是悬停确认唯一会误触的地方。
     private var requiresExitFirst = false
+
+    /// Probe-only cursor source. Replay the actual timer, geometry, animation and callbacks
+    /// with a fixed path, without posting a system event or moving the user's pointer.
+    fileprivate var probeStartedAt: CFTimeInterval?
+    private var cursorLocation: NSPoint {
+        guard let probeStartedAt else { return NSEvent.mouseLocation }
+        let time = CACurrentMediaTime() - probeStartedAt
+        let inside = (0.5..<1.5).contains(time) || time >= 5.1
+        return NSPoint(x: ringFrame.midX + (inside ? 0 : dwellRingDiameter), y: ringFrame.midY)
+    }
     /// 每次呈现递增。用来让上一次还没执行的淡出收尾作废，
     /// 否则它会把新呈现的那个圆环一起藏掉。
     private var presentation: UInt64 = 0
@@ -1120,36 +971,17 @@ private final class DwellConfirm: NSObject {
         view.wantsLayer = true
         hostLayer = view.layer ?? CALayer()
 
-        let lineWidth = dwellRingLineWidth
-        let layerFrame = CGRect(x: 0, y: 0, width: canvasSize, height: canvasSize)
-        let path = CGPath(
-            ellipseIn: CGRect(
-                x: dwellRingPadding + lineWidth / 2,
-                y: dwellRingPadding + lineWidth / 2,
-                width: dwellRingDiameter - lineWidth,
-                height: dwellRingDiameter - lineWidth
-            ),
-            transform: nil
-        )
-        let specs: [(CAShapeLayer, NSColor)] = [
-            (trackLayer, NSColor.white.withAlphaComponent(0.30)),
-            (progressLayer, accentColor.withAlphaComponent(0.92))
-        ]
-        for (shape, color) in specs {
-            // 明确图层尺寸，让旋转围绕画布中心发生；不能依赖零尺寸图层的隐式行为。
-            shape.frame = layerFrame
-            shape.path = path
-            shape.fillColor = nil
-            shape.strokeColor = color.cgColor
-            shape.lineWidth = lineWidth
-            shape.lineCap = .round
-            applyReadableBackdrop(to: shape)
-            hostLayer.addSublayer(shape)
-        }
-        trackLayer.strokeEnd = 1
-        // strokeEnd 要从 12 点开始顺时针填 —— CALayer 的 0 度在 3 点方向，所以转 -90°。
+        let frame = CGRect(x: 0, y: 0, width: canvasSize, height: canvasSize)
+        trackLayer.frame = frame
+        progressLayer.frame = frame
+        progressLayer.path = RangeArtwork.progressPath(center: CGPoint(x: frame.midX, y: frame.midY))
+        progressLayer.fillColor = nil
+        progressLayer.strokeColor = RangeArtwork.mint.cgColor
+        progressLayer.lineWidth = 3
+        progressLayer.lineCap = .round
         progressLayer.strokeEnd = 0
-        progressLayer.transform = CATransform3DMakeRotation(-.pi / 2, 0, 0, 1)
+        hostLayer.addSublayer(trackLayer)
+        hostLayer.addSublayer(progressLayer)
 
         window.contentView = view
         super.init()
@@ -1174,6 +1006,7 @@ private final class DwellConfirm: NSObject {
         enteredAt = nil
         progressLayer.removeAllAnimations()
         let scale = target?.backingScaleFactor ?? 2
+        trackLayer.contents = RangeArtwork.dwell(scale: scale)
         trackLayer.contentsScale = scale
         progressLayer.contentsScale = scale
         withoutImplicitAnimations {
@@ -1189,7 +1022,7 @@ private final class DwellConfirm: NSObject {
         window.orderFrontRegardless()
 
         // 出现时鼠标若已经在圈里，必须先移出去一次。
-        requiresExitFirst = containsCursor(NSEvent.mouseLocation)
+        requiresExitFirst = containsCursor(cursorLocation)
 
         // 退化用法：`--dwell-seconds 0` ⇒ 不要求悬停，直接确认。
         guard dwellConfirmSeconds > 0 else {
@@ -1251,7 +1084,7 @@ private final class DwellConfirm: NSObject {
     }
     fileprivate var isVisible: Bool { window.isVisible }
     fileprivate var ignoresMouseEvents: Bool { window.ignoresMouseEvents }
-    fileprivate var cursorInsideRing: Bool { containsCursor(NSEvent.mouseLocation) }
+    fileprivate var cursorInsideRing: Bool { containsCursor(cursorLocation) }
     fileprivate var progressState: String {
         if requiresExitFirst { return "waitingForExit" }
         if enteredAt != nil { return "filling" }
@@ -1275,7 +1108,7 @@ private final class DwellConfirm: NSObject {
     /// 一次读数。整段悬停逻辑只有「进没进去」一个事实，其余都是它的状态机。
     @objc private func sample() {
         let now = CACurrentMediaTime()
-        let inside = containsCursor(NSEvent.mouseLocation)
+        let inside = containsCursor(cursorLocation)
 
         if requiresExitFirst {
             // 呈现时鼠标已经在圈里：先等它离开一次，才开始认「进入」。
@@ -1345,280 +1178,6 @@ private final class DwellConfirm: NSObject {
 }
 
 @MainActor
-private final class SensitivityPanelController: NSWindowController, NSTextFieldDelegate {
-    private let profilePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let displayModePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let sensitivityField = NSTextField()
-    private let dpiField = NSTextField()
-    private let distanceLabel = NSTextField(labelWithString: "")
-    private let autoStartCheckbox = NSButton(checkboxWithTitle: "Agent 工作时自动开始", target: nil, action: nil)
-    private let launchAtLoginCheckbox = NSButton(checkboxWithTitle: "登录时启动", target: nil, action: nil)
-    private let validationLabel = NSTextField(labelWithString: "")
-    private var displayedConfiguration = FPSSensitivity.defaultTactical
-    private var csDisplayMode = FPSDisplayMode.widescreen16x9
-    var onApply: ((FPSSensitivity, FPSDisplayMode, Bool, Bool) -> Bool)?
-
-    init() {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 430, height: 372),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = "设置"
-        panel.isReleasedWhenClosed = false
-        super.init(window: panel)
-        buildContent(in: panel)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func present(
-        configuration: FPSSensitivity,
-        displayMode: FPSDisplayMode,
-        autoStart: Bool,
-        launchAtLogin: Bool
-    ) {
-        displayedConfiguration = configuration
-        csDisplayMode = displayMode
-        profilePopup.selectItem(at: FPSGameProfile.allCases.firstIndex(of: configuration.profile) ?? 0)
-        sensitivityField.stringValue = Self.format(configuration.value, maximumFractionDigits: 9)
-        dpiField.stringValue = configuration.dpi.map {
-            Self.format($0, maximumFractionDigits: 0)
-        } ?? ""
-        autoStartCheckbox.state = autoStart ? .on : .off
-        launchAtLoginCheckbox.state = launchAtLogin ? .on : .off
-        validationLabel.stringValue = "设置将在下一局生效"
-        validationLabel.textColor = .secondaryLabelColor
-        refreshDisplayModeControl(for: configuration.profile)
-        refreshDistance()
-
-        guard let window else { return }
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        sensitivityField.selectText(nil)
-    }
-
-    fileprivate var probeLines: [String] {
-        [
-            "settingsPanelVisible=\(window?.isVisible ?? false)",
-            "settingsPanelTitle=\(window?.title ?? "nil")",
-            "settingsPanelProfile=\(profilePopup.titleOfSelectedItem ?? "nil")",
-            "settingsPanelDisplayMode=\(displayModePopup.titleOfSelectedItem ?? "nil")",
-            "settingsPanelDisplayModeEnabled=\(displayModePopup.isEnabled)",
-            "settingsPanelValue=\(sensitivityField.stringValue)",
-            "settingsPanelDPI=\(dpiField.stringValue)",
-            "settingsPanelDistance=\(distanceLabel.stringValue)",
-            "settingsPanelAutoStart=\(autoStartCheckbox.state == .on)",
-            "settingsPanelLaunchAtLogin=\(launchAtLoginCheckbox.state == .on)"
-        ]
-    }
-
-    fileprivate func selectProfileForProbe(_ profile: FPSGameProfile) {
-        guard let index = FPSGameProfile.allCases.firstIndex(of: profile) else { return }
-        profilePopup.selectItem(at: index)
-        profileChanged()
-    }
-
-    private func buildContent(in panel: NSPanel) {
-        profilePopup.addItems(withTitles: FPSGameProfile.allCases.map(\.displayName))
-        profilePopup.target = self
-        profilePopup.action = #selector(profileChanged)
-
-        displayModePopup.addItems(withTitles: FPSDisplayMode.allCases.map(\.displayName))
-        displayModePopup.target = self
-        displayModePopup.action = #selector(displayModeChanged)
-
-        for field in [sensitivityField, dpiField] {
-            field.alignment = .right
-            field.delegate = self
-            field.target = self
-            field.action = #selector(valueChanged)
-        }
-        dpiField.placeholderString = "可选，仅用于 cm/360"
-
-        distanceLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
-        validationLabel.font = .systemFont(ofSize: 12)
-
-        let applyButton = NSButton(title: "应用", target: self, action: #selector(applySettings))
-        applyButton.keyEquivalent = "\r"
-        let cancelButton = NSButton(title: "取消", target: self, action: #selector(cancel))
-        cancelButton.keyEquivalent = "\u{1b}"
-
-        let rows = NSStackView(views: [
-            makeRow(label: "自动行为", control: autoStartCheckbox),
-            makeRow(label: "系统", control: launchAtLoginCheckbox),
-            makeRow(label: "游戏配置", control: profilePopup),
-            makeRow(label: "游戏画面", control: displayModePopup),
-            makeRow(label: "游戏内灵敏度", control: sensitivityField),
-            makeRow(label: "鼠标 DPI（可选）", control: dpiField),
-            makeRow(label: "物理距离", control: distanceLabel)
-        ])
-        rows.orientation = .vertical
-        rows.spacing = 12
-        rows.alignment = .leading
-
-        let buttons = NSStackView(views: [cancelButton, applyButton])
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
-        buttons.alignment = .centerY
-
-        let root = NSStackView(views: [rows, validationLabel, buttons])
-        root.orientation = .vertical
-        root.spacing = 14
-        root.alignment = .trailing
-        root.translatesAutoresizingMaskIntoConstraints = false
-
-        let content = NSView()
-        content.addSubview(root)
-        panel.contentView = content
-        NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
-            root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            root.topAnchor.constraint(equalTo: content.topAnchor, constant: 22),
-            root.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -18),
-            rows.widthAnchor.constraint(equalTo: root.widthAnchor),
-            validationLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor)
-        ])
-    }
-
-    private func makeRow(label: String, control: NSView) -> NSStackView {
-        let title = NSTextField(labelWithString: label)
-        title.alignment = .right
-        title.widthAnchor.constraint(equalToConstant: 104).isActive = true
-        control.widthAnchor.constraint(equalToConstant: 220).isActive = true
-        let row = NSStackView(views: [title, control])
-        row.orientation = .horizontal
-        row.spacing = 12
-        row.alignment = .centerY
-        return row
-    }
-
-    @objc private func profileChanged() {
-        guard profilePopup.indexOfSelectedItem >= 0 else { return }
-        let newProfile = FPSGameProfile.allCases[profilePopup.indexOfSelectedItem]
-
-        if displayedConfiguration.profile == .counterStrike2,
-           displayModePopup.indexOfSelectedItem >= 0 {
-            csDisplayMode = FPSDisplayMode.allCases[displayModePopup.indexOfSelectedItem]
-        }
-
-        // action 触发时下拉框已经切到新 profile，但输入框里的数字仍属于旧 profile。
-        // 必须用上一次已知 profile 解释这个数字，再换算；否则 VALORANT 0.327 会被当成
-        // CS2 0.327，表面切换了游戏，实际 cm/360 会偏 3.18 倍。
-        let source = currentFields(profile: displayedConfiguration.profile) ?? displayedConfiguration
-        let converted = source.converted(to: newProfile)
-        displayedConfiguration = converted
-        sensitivityField.stringValue = Self.format(converted.value, maximumFractionDigits: 9)
-        dpiField.stringValue = converted.dpi.map {
-            Self.format($0, maximumFractionDigits: 0)
-        } ?? ""
-        refreshDisplayModeControl(for: newProfile)
-        refreshDistance()
-    }
-
-    @objc private func displayModeChanged() {
-        guard displayedConfiguration.profile == .counterStrike2,
-              displayModePopup.indexOfSelectedItem >= 0
-        else { return }
-        csDisplayMode = FPSDisplayMode.allCases[displayModePopup.indexOfSelectedItem]
-    }
-
-    private func refreshDisplayModeControl(for profile: FPSGameProfile) {
-        let mode = profile == .valorant ? FPSDisplayMode.widescreen16x9 : csDisplayMode
-        displayModePopup.selectItem(at: FPSDisplayMode.allCases.firstIndex(of: mode) ?? 0)
-        displayModePopup.isEnabled = profile == .counterStrike2
-    }
-
-    @objc private func valueChanged() {
-        if let configuration = currentFields() {
-            displayedConfiguration = configuration
-        }
-        refreshDistance()
-    }
-
-    func controlTextDidChange(_ obj: Notification) {
-        if let configuration = currentFields() {
-            displayedConfiguration = configuration
-        }
-        refreshDistance()
-    }
-
-    private func refreshDistance() {
-        guard let configuration = currentFields() else {
-            distanceLabel.stringValue = "—"
-            return
-        }
-        guard let distance = configuration.centimetersPer360 else {
-            distanceLabel.stringValue = "填写 DPI 后显示"
-            return
-        }
-        distanceLabel.stringValue = String(format: "%.1f cm/360", distance)
-    }
-
-    private func currentFields(profile explicitProfile: FPSGameProfile? = nil) -> FPSSensitivity? {
-        let profile: FPSGameProfile
-        if let explicitProfile {
-            profile = explicitProfile
-        } else {
-            guard profilePopup.indexOfSelectedItem >= 0 else { return nil }
-            profile = FPSGameProfile.allCases[profilePopup.indexOfSelectedItem]
-        }
-        let valueText = sensitivityField.stringValue.replacingOccurrences(of: ",", with: ".")
-        let dpiText = dpiField.stringValue
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
-        guard let value = Double(valueText) else { return nil }
-        let dpi: Double?
-        if dpiText.isEmpty {
-            dpi = nil
-        } else if let parsedDPI = Double(dpiText) {
-            dpi = parsedDPI
-        } else {
-            return nil
-        }
-        return FPSSensitivity(profile: profile, value: value, dpi: dpi)
-    }
-
-    @objc private func applySettings() {
-        guard let configuration = currentFields() else {
-            validationLabel.stringValue = "灵敏度须大于 0；DPI 可留空，填写时也须大于 0"
-            validationLabel.textColor = .systemRed
-            NSSound.beep()
-            return
-        }
-        displayedConfiguration = configuration
-        guard onApply?(
-            configuration,
-            csDisplayMode,
-            autoStartCheckbox.state == .on,
-            launchAtLoginCheckbox.state == .on
-        ) ?? true else {
-            validationLabel.stringValue = "“登录时启动”设置失败，请稍后重试"
-            validationLabel.textColor = .systemRed
-            NSSound.beep()
-            return
-        }
-        window?.close()
-    }
-
-    @objc private func cancel() {
-        window?.close()
-    }
-
-    private static func format(_ value: Double, maximumFractionDigits: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = maximumFractionDigits
-        return formatter.string(from: NSNumber(value: value)) ?? String(value)
-    }
-}
-
-@MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private struct PendingAutoStart {
         let provider: AgentProvider
@@ -1636,7 +1195,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var signalSources: [DispatchSourceSignal] = []
     private var statusMenuItem: NSMenuItem?
     private var startMenuItem: NSMenuItem?
+    private var microMenuItem: NSMenuItem?
     private var settingsMenuItem: NSMenuItem?
+    private var historyMenuItem: NSMenuItem?
+    private var history = TrainingHistory()
+    private var trainingPanel: TrainingPanel?
     private var sensitivityPanelController: SensitivityPanelController?
     private var ipcServer: UnixDatagramServer?
     private var ipcListenerAvailable = false
@@ -1737,36 +1300,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         overlayScreen = screen
 
-        let window = AimWindow(
-            contentRect: screen.frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false,
-            screen: screen
-        )
-        window.level = overlayWindowLevel
-        // 甲形态的关键两行：窗口本身完全透明，桌面与工作窗口直接透过它显示。
-        // 注意「视觉透明」不等于「事件穿透」—— 覆盖层照样吃掉整屏的点击，
-        // 所以玩的时候工作应用既点不动也打不了字，这正是不做成穿透的代价。
-        window.backgroundColor = transparentOverlay ? .clear : baseColor
-        window.isOpaque = !transparentOverlay
-        window.ignoresMouseEvents = true
-        window.hasShadow = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.delegate = self
-
-        let view = AimView(frame: screen.frame)
-        view.wantsLayer = true
-        view.onEndRequested = { [weak self] reason in self?.endRound(reason: reason) }
-        window.contentView = view
-        self.window = window
-        self.gameView = view
-        window.orderOut(nil)
-
-        startIPCListener()
+        if let directory = stringArgument("--probe-round-trip") {
+            runRoundProbe(directory: directory)
+            NSApp.terminate(nil)
+            return
+        }
+        if !replayDwell { startIPCListener() }
         updateAgentUI(agentState.aggregate)
 
-        // 启动之后屏幕上必须**有东西**。主窗口 `orderOut(nil)` 后，Dock 和菜单栏能表明
+        // 首局前无需创建全屏窗口。Dock 和菜单栏能表明
         // 应用正在运行；底部圆环同时承担「我启动了」和「怎么开始」两件事，
         // 不用点、不用读，10 秒后自己走开。
         if CommandLine.arguments.contains("--autostart") {
@@ -1789,9 +1331,65 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             sensitivityPanelController?.selectProfileForProbe(profile)
         }
 
+        if CommandLine.arguments.contains("--show-history") { openHistory() }
         if let probePath = stringArgument("--probe-ui") {
             scheduleUIProbe(to: probePath)
         }
+    }
+
+    /// Local events only. Do not inject clicks or keystrokes into the user's desktop.
+    private func runRoundProbe(directory: String) {
+        let url = URL(fileURLWithPath: directory, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        func export(_ view: NSView?, _ name: String) {
+            guard let view else { return }
+            view.window?.appearance = NSAppearance(named: .aqua)
+            view.window?.displayIfNeeded()
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                if let context = NSGraphicsContext(bitmapImageRep: rep)?.cgContext {
+                    context.setBlendMode(.destinationOver)
+                    context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+                    context.fill(CGRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh))
+                }
+            }
+            try? rep.representation(using: .png, properties: [:])?.write(to: url.appendingPathComponent(name))
+        }
+        guard let startMenuItem, let action = startMenuItem.action,
+              NSApp.sendAction(action, to: startMenuItem.target, from: startMenuItem),
+              let gameView else { return }
+        defer { if gameView.isPlaying { endRound(reason: .escape) } }
+        gameView.probeShots()
+        print("action=\(NSStringFromSelector(action)) playing=\(gameView.isPlaying) shots=\(gameView.shotCount)")
+        guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: 0, windowNumber: window?.windowNumber ?? 0, context: nil,
+                    characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
+        else { return }
+        gameView.keyDown(with: escape)
+        print("afterEsc=\(gameView.isPlaying) passthrough=\(window?.ignoresMouseEvents == true) visible=\(window?.isVisible == true)")
+        openHistory()
+        print(trainingPanel?.probeLines.joined(separator: "\n") ?? "")
+        export(trainingPanel?.window?.contentView, "history.png")
+        trainingPanel?.close()
+        guard let microMenuItem, let microAction = microMenuItem.action,
+              NSApp.sendAction(microAction, to: microMenuItem.target, from: microMenuItem) else { return }
+        gameView.probeMicro()
+        gameView.keyDown(with: escape)
+        openHistory()
+        export(trainingPanel?.window?.contentView, "micro.png")
+        trainingPanel?.close()
+        openSettings()
+        if let controller = sensitivityPanelController {
+            export(controller.window?.contentView, "settings.png")
+            for profile in [FPSGameProfile.valorant, .counterStrike2, .valorant] {
+                controller.selectProfileForProbe(profile)
+                print(controller.probeLines.joined(separator: "\n"))
+            }
+            controller.close()
+        }
+        fflush(nil)
     }
 
     /// 调试开关：把圆环、统一设置窗口和主菜单是否出现写成可读结果。
@@ -1807,7 +1405,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let suite = UserDefaults(suiteName: DefaultsKey.probeSuite)
         suite?.removePersistentDomain(forName: DefaultsKey.probeSuite)
 
-        for (label, delay) in [("at1s", 1.0), ("at8s", 8.0), ("at12s", 12.0)] {
+        var times = [("at1s", 1.0), ("at8s", 8.0), ("at12s", 12.0)]
+        if replayDwell { times.insert(("at2s", 2.0), at: 1) }
+        for (label, delay) in times {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
                 let snapshot = self.uiProbeSnapshot(label: label)
@@ -1822,15 +1422,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let moment: String
         switch label {
         case "at1s": moment = "1 秒"
+        case "at2s": moment = "2 秒"
         case "at8s": moment = "8 秒"
         default: moment = "12 秒"
         }
         var lines: [String] = ["[\(label)] 观测时刻 = 启动后 \(moment)"]
         lines.append("mainMenu=\(NSApplication.shared.mainMenu?.items.compactMap(\.submenu?.title).joined(separator: ",") ?? "nil")")
         lines.append("statusItem=absent")
+        lines.append("cursorSource=\(replayDwell ? "replay" : "system")")
         lines.append("autoStartOnAgentWork=\(autoStartOnAgentWork)")
         lines.append("isPlaying=\(gameView?.isPlaying ?? false)")
+        lines.append("overlayAllocated=\(window != nil)")
+        if let trainingPanel { lines.append(contentsOf: trainingPanel.probeLines) }
         lines.append("overlayWindowVisible=\(window?.isVisible ?? false)")
+        lines.append("overlayPassthrough=\(window?.ignoresMouseEvents ?? true)")
         lines.append("idleAbandonSeconds=\(idleAbandonSeconds)")
         lines.append("idleAge=\(String(format: "%.2f", gameView?.idleAge ?? 0))")
         lines.append("shots=\(gameView?.shotCount ?? 0)")
@@ -1881,6 +1486,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
         let ring = dwell ?? DwellConfirm(screen: overlayScreen)
         dwell = ring
+        if replayDwell { ring.probeStartedAt = CACurrentMediaTime() }
         ring.onConfirm = { [weak self] in
             guard let self else { return }
             self.dwell = nil
@@ -1924,9 +1530,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         applicationMenu.addItem(status)
         applicationMenu.addItem(.separator())
 
-        let start = NSMenuItem(title: "开始训练", action: #selector(beginRound), keyEquivalent: "")
+        let start = NSMenuItem(title: "开始训练", action: #selector(beginRound), keyEquivalent: "1")
         start.target = self
         applicationMenu.addItem(start)
+        let precision = NSMenuItem(title: "定心微调", action: #selector(beginMicro), keyEquivalent: "3")
+        precision.target = self
+        microMenuItem = precision
+        applicationMenu.addItem(precision)
+        let review = NSMenuItem(title: "训练记录…", action: #selector(openHistory), keyEquivalent: "2")
+        review.target = self
+        historyMenuItem = review
+        applicationMenu.addItem(review)
 
         let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
@@ -1965,7 +1579,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         settingsMenuItem = settings
     }
 
+    @objc private func openHistory() {
+        guard !isTerminating, gameView?.isPlaying != true else { return }
+        dismissDwell()
+        let panel = trainingPanel ?? TrainingPanel()
+        trainingPanel = panel
+        panel.onStart = { [weak self] mode in self?.begin(mode) }
+        panel.present(history)
+    }
+
     @objc private func openSettings() {
+        guard !isTerminating, gameView?.isPlaying != true else { return }
+        dismissDwell()
         let controller = sensitivityPanelController ?? SensitivityPanelController()
         sensitivityPanelController = controller
         controller.onApply = { [weak self] configuration, displayMode, autoStart, launchAtLogin in
@@ -2091,17 +1716,54 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private func updateAgentUI(_ aggregate: AgentAggregate) {
         let statusText = ipcListenerAvailable ? aggregate.menuText : "当前状态：监听不可用"
         statusMenuItem?.title = statusText
-        gameView?.updateAgentAggregate(aggregate)
         startMenuItem?.isEnabled = gameView?.isPlaying != true && !isTerminating
+        microMenuItem?.isEnabled = gameView?.isPlaying != true && !isTerminating
+        historyMenuItem?.isEnabled = gameView?.isPlaying != true && !isTerminating
         settingsMenuItem?.isEnabled = gameView?.isPlaying != true && !isTerminating
     }
 
-    @objc private func beginRound() {
-        guard !isTerminating,
-              let window,
-              let gameView,
-              !gameView.isPlaying
+    private func prepareOverlay(on screen: NSScreen) {
+        if let window {
+            window.setFrame(screen.frame, display: false)
+            return
+        }
+        let window = AimWindow(
+            contentRect: screen.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false,
+            screen: screen
+        )
+        window.level = overlayWindowLevel
+        // 甲形态的关键两行：窗口本身完全透明，桌面与工作窗口直接透过它显示。
+        // 注意「视觉透明」不等于「事件穿透」—— 覆盖层照样吃掉整屏的点击，
+        // 所以玩的时候工作应用既点不动也打不了字，这正是不做成穿透的代价。
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.ignoresMouseEvents = true
+        window.hasShadow = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.delegate = self
+
+        let view = AimView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        view.wantsLayer = true
+        view.onEndRequested = { [weak self] reason in self?.endRound(reason: reason) }
+        window.contentView = view
+        self.window = window
+        self.gameView = view
+        window.orderOut(nil)
+    }
+
+    @objc private func beginRound() { begin(.classic) }
+    @objc private func beginMicro() { begin(.micro) }
+
+    private func begin(_ mode: TrainingMode) {
+        guard !isTerminating, gameView?.isPlaying != true,
+              let screen = NSScreen.screens.first(where: { $0 == overlayScreen }) ?? NSScreen.main
         else { return }
+        trainingPanel?.close()
+        prepareOverlay(on: screen)
+        guard let gameView else { return }
 
         cancelPendingAutoStart()
         // 兜底：任何路径进到开局，等待确认的圆环都不该再留着。
@@ -2112,19 +1774,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if let frontmost, frontmost.processIdentifier != ownPID {
             lastExternalApplicationPID = frontmost.processIdentifier
         }
-        returnApplicationPID = lastExternalApplicationPID
-        returnCursorLocation = CGEvent(source: nil)?.location
+        returnApplicationPID = replayDwell ? nil : lastExternalApplicationPID
+        returnCursorLocation = replayDwell ? nil : CGEvent(source: nil)?.location
         roundGeneration &+= 1
 
         gameView.beginRoundContent(
             sensitivity: sensitivityConfiguration,
-            displayMode: csDisplayModeConfiguration
+            displayMode: csDisplayModeConfiguration,
+            mode: mode
         )
-        window.ignoresMouseEvents = false
-        window.orderFrontRegardless()
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(gameView)
         gameView.restoreInputOwnershipIfPlaying()
         updateAgentUI(agentState.aggregate)
     }
@@ -2134,10 +1792,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         roundGeneration &+= 1
         let endingGeneration = roundGeneration
 
+        let result = gameView.result
         gameView.endRoundContent()
         window.ignoresMouseEvents = true
         window.orderOut(nil)
         restoreCursorLocation()
+        history.record(result)
+        if let last = history.rounds.first {
+            let board = last.stats.board
+            historyMenuItem?.title = "训练记录…    上局 \(board.hits)/\(board.shots) 命中"
+        }
 
         let applicationPID = returnApplicationPID
         returnApplicationPID = nil

@@ -143,9 +143,10 @@ impl TargetField {
                 origin.x + rng.next_double(-extent.x, extent.x),
                 origin.y + rng.next_double(-extent.y, extent.y),
             );
-            let occupied: Vec<AimTarget> = self.targets.iter().flatten().copied().collect();
-            if occupied
+            if self
+                .targets
                 .iter()
+                .flatten()
                 .all(|target| target.center.distance(candidate) > spacing)
             {
                 break;
@@ -190,12 +191,26 @@ impl TargetField {
     /// 取「圆心距 ≤ 半径」里最近的那一只；距离相同时取序号小的
     /// （严格小于比较决定了这一点，别改成 `<=`）。
     pub fn hit_test(&self, point: AimPoint) -> Option<usize> {
+        self.hit_test_with(point, None)
+    }
+
+    /// A mask replaces the circular boundary, including visible square corners.
+    pub fn hit_test_with(
+        &self,
+        point: AimPoint,
+        mask: Option<&dyn Fn(AimPoint, AimTarget) -> bool>,
+    ) -> Option<usize> {
         let mut best: Option<usize> = None;
         let mut best_distance = f64::MAX;
         for (index, target) in self.targets.iter().enumerate() {
             let Some(target) = target else { continue };
             let distance = target.center.distance(point);
-            if distance <= target.radius() && distance < best_distance {
+            if distance < best_distance
+                && mask.map_or_else(
+                    || distance <= target.radius(),
+                    |contains| contains(point, *target),
+                )
+            {
                 best_distance = distance;
                 best = Some(index);
             }
